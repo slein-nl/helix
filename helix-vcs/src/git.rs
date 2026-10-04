@@ -93,6 +93,51 @@ pub(super) fn get_current_head_name(repo: &ThreadSafeRepository) -> Result<Arc<A
     Ok(Arc::new(ArcSwap::from_pointee(name.into_boxed_str())))
 }
 
+pub(super) fn conflict_stages(
+    repo: &ThreadSafeRepository,
+    file: &Path,
+) -> Result<crate::ConflictStages> {
+    use gix::index::entry::{Mode, Stage};
+
+    let repo = repo.to_thread_local();
+    let file = gix::path::realpath(file)?;
+    let relative = file.strip_prefix(repo.workdir().context("Working tree not found")?)?;
+    let relative = gix::path::try_into_bstr(relative)?;
+    let index = repo.index_or_empty()?;
+    let mut stages = crate::ConflictStages {
+        base: None,
+        ours: None,
+        theirs: None,
+    };
+    let (mut pipeline, _) = repo.filter_pipeline(None)?;
+    for entry in index.entries() {
+        if entry.path(&index) != relative.as_ref() || entry.stage() == Stage::Unconflicted {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE,
+            "Merge mode supports regular text files only"
+        );
+        let object = repo.find_object(entry.id)?;
+        let mut outcome =
+            pipeline.convert_to_worktree(&object.data, relative.as_ref(), Delay::Forbid)?;
+        let mut bytes = Vec::new();
+        outcome.read_to_end(&mut bytes)?;
+        anyhow::ensure!(!bytes.contains(&0), "Binary conflicts are not supported");
+        match entry.stage() {
+            Stage::Base => stages.base = Some(bytes),
+            Stage::Ours => stages.ours = Some(bytes),
+            Stage::Theirs => stages.theirs = Some(bytes),
+            Stage::Unconflicted => unreachable!(),
+        }
+    }
+    anyhow::ensure!(
+        stages.base.is_some() || stages.ours.is_some() || stages.theirs.is_some(),
+        "This file has no unresolved Git index entries"
+    );
+    Ok(stages)
+}
+
 pub(super) fn for_each_changed_file(
     repo: &ThreadSafeRepository,
     revision: &str,

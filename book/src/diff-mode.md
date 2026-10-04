@@ -83,6 +83,55 @@ Use `]g` and `[g` to jump between changed hunks, the same bindings that navigate
 the historical pane is closed. For two-file comparisons, both buffers stay open
 as independent documents.
 
+## Resolving Git conflicts
+
+After a merge, rebase, or cherry-pick reports conflicts, open a conflicted file
+with `Space g` and run `:merge`. Your editable result stays on the left, including
+unsaved edits and any conflicts you have already resolved. The right pane shows
+a read-only reference, initially **theirs**. Opening merge mode never regenerates
+the result file or changes the Git index.
+
+| Command | Action |
+| ------- | ------ |
+| `:merge` | Open merge mode for the current conflicted file. |
+| `:merge-show ours` | Show Git index stage 2 on the right. |
+| `:merge-show theirs` | Show Git index stage 3 on the right. |
+| `:merge-show base` | Show the common ancestor, Git index stage 1. |
+| `:merge-ours` | Keep the current conflict's ours section. |
+| `:merge-theirs` | Keep the current conflict's theirs section. |
+| `:merge-both` | Keep ours followed by theirs. |
+| `:merge-off` | Close the reference pane, preserving your edits. |
+
+In merge mode, `]g` / `[g` (and any bindings for `goto_next_change` /
+`goto_prev_change`, such as `Alt-e` / `Alt-q`) navigate unresolved conflict
+markers rather than all differences. Navigation from the reference pane returns
+to the result. Place the cursor anywhere inside a conflict in the **result pane**
+before accepting a version. Each acceptance is one undoable edit; it removes
+the markers, affects only that conflict, and preserves surrounding edits.
+You can also edit and remove markers manually. Acceptance uses the current
+sections inside the markers, including your edits, rather than replacing the
+whole file with an index version. `:diffget` and `:diffput` are disabled in merge
+mode to avoid accidentally copying unrelated changes or partial markers.
+
+References come from the actual unmerged index entries, not branch names.
+**During a rebase, ours is the branch being rebased onto, and theirs is the
+commit being replayed.** The labels always use Git's stage semantics.
+`:diff-base` still changes ordinary Git comparisons, but never merge references.
+References are captured when merge mode opens; close and reopen it if another
+process changes the conflict stages.
+
+This first version supports regular text conflicts with standard, diff3, or
+zdiff3 markers, including custom marker widths. Add/add conflicts work, but
+have no base reference. Binary files, symlinks, and conflicts with a missing
+ours/theirs stage (such as modify/delete) require manual resolution. Rename
+and file-mode decisions are not managed by merge mode. Malformed or nested
+markers must be repaired manually before automated acceptance can proceed.
+
+Once the result looks correct, `:write`, then explicitly run `git add -- <file>`
+in your shell. Continue the merge, rebase, or cherry-pick using Git. Neither
+closing merge mode nor removing all markers stages anything or guarantees that
+the resulting code is correct. This is not yet a `git mergetool` adapter.
+
 ## Theme keys
 
 These scopes apply in diff mode:

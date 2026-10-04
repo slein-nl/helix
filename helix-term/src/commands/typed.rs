@@ -116,7 +116,15 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
     }
 
     // last view and we have unsaved changes
-    if cx.editor.tree.views().count() == 1 {
+    if cx.editor.tree.views().count() == 1
+        || (cx.editor.tree.views().count() == 2
+            && cx
+                .editor
+                .diff_session_for(cx.editor.tree.focus)
+                .is_some_and(|session| {
+                    session.merge.is_some() && session.view_b() == cx.editor.tree.focus
+                }))
+    {
         buffers_remaining_impl(cx.editor)?
     }
 
@@ -2687,6 +2695,60 @@ fn run_shell_command(
     Ok(())
 }
 
+fn merge_open(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        cx.editor.open_merge()?;
+    }
+    Ok(())
+}
+
+fn merge_show(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        cx.editor.show_merge_reference(args.first().unwrap())?;
+    }
+    Ok(())
+}
+
+fn merge_ours(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        cx.editor.accept_merge_conflict("ours")?;
+    }
+    Ok(())
+}
+
+fn merge_theirs(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        cx.editor.accept_merge_conflict("theirs")?;
+    }
+    Ok(())
+}
+
+fn merge_both(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        cx.editor.accept_merge_conflict("both")?;
+    }
+    Ok(())
+}
+
+fn merge_off(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        anyhow::ensure!(
+            cx.editor
+                .diff_session_for(cx.editor.tree.focus)
+                .is_some_and(|session| session.merge.is_some()),
+            "Not in merge mode"
+        );
+        cx.editor.end_git_diff(cx.editor.tree.focus);
+        cx.editor
+            .set_status("Merge view closed; edits preserved, nothing staged");
+    }
+    Ok(())
+}
+
 fn diff_git(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
@@ -2776,6 +2838,12 @@ fn reset_diff_change(
 
     let scrolloff = cx.editor.config().scrolloff;
     let view_id = cx.editor.tree.focus;
+    anyhow::ensure!(
+        !cx.editor
+            .diff_session_for(view_id)
+            .is_some_and(|session| session.merge.is_some()),
+        "Use :merge-ours, :merge-theirs, or :merge-both to resolve a conflict"
+    );
 
     let session_info = cx
         .editor
@@ -2875,6 +2943,12 @@ fn diff_put(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> an
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    anyhow::ensure!(
+        !cx.editor
+            .diff_session_for(cx.editor.tree.focus)
+            .is_some_and(|session| session.merge.is_some()),
+        "Use :merge-ours, :merge-theirs, or :merge-both from the result pane"
+    );
 
     let view_id = cx.editor.tree.focus;
 
@@ -4249,6 +4323,72 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         fun: run_shell_command,
         completer: SHELL_COMPLETER,
         signature: SHELL_SIGNATURE,
+    },
+    TypableCommand {
+        name: "merge",
+        aliases: &[],
+        doc: "Open the current conflicted file in two-pane merge mode; keep the editable result on the left.",
+        fun: merge_open,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "merge-show",
+        aliases: &[],
+        doc: "Show ours, theirs, or base in the read-only merge reference pane.",
+        fun: merge_show,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (1, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "merge-ours",
+        aliases: &[],
+        doc: "Resolve the conflict under the cursor using its ours section.",
+        fun: merge_ours,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "merge-theirs",
+        aliases: &[],
+        doc: "Resolve the conflict under the cursor using its theirs section.",
+        fun: merge_theirs,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "merge-both",
+        aliases: &[],
+        doc: "Resolve the conflict under the cursor using ours followed by theirs.",
+        fun: merge_both,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "merge-off",
+        aliases: &[],
+        doc: "Close the merge reference pane without discarding edits or staging the file.",
+        fun: merge_off,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
     },
     TypableCommand {
         name: "diff",

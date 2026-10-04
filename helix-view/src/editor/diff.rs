@@ -38,6 +38,9 @@ impl Editor {
 
         let mut snapshots = Vec::new();
         for session in &self.diff_sessions {
+            if session.merge.is_some() {
+                continue;
+            }
             let document = &self.documents[&session.doc_a()];
             if let Some((source_path, _)) = &document.git_snapshot {
                 if self.diff_providers.same_repository(path, source_path) {
@@ -75,6 +78,10 @@ impl Editor {
         let path = self.git_diff_path()?;
         if let Some(session) = self.diff_session_for(self.tree.focus) {
             anyhow::ensure!(
+                session.merge.is_none(),
+                "Use :merge-off before opening a Git diff"
+            );
+            anyhow::ensure!(
                 self.documents[&session.doc_a()].git_snapshot.is_some(),
                 "Already comparing two buffers; use :diff-off first"
             );
@@ -94,15 +101,30 @@ impl Editor {
         let source = &self.documents[&source_id];
         let bytes = self.diff_providers.diff_base(&path)?;
         let (text, ..) = from_reader(&mut bytes.as_slice(), Some(source.encoding()))?;
+        self.open_git_comparison(path, revision, text, None);
+        Ok(())
+    }
+
+    pub(super) fn open_git_comparison(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        text: helix_core::Rope,
+        merge: Option<crate::merge::MergeSession>,
+    ) {
+        let focus = self.tree.focus;
+        let source_id = self.tree.get(focus).doc;
+        let source = &self.documents[&source_id];
         let source_line = source
             .selection(focus)
             .primary()
             .cursor_line(source.text().slice(..));
-        let snapshot = source.git_snapshot_document(path, revision, text);
+        let snapshot = source.git_snapshot_document(path, label, text);
         let snapshot_id = self.new_file_from_document(Action::VerticalSplit, snapshot);
         let snapshot_view = self.tree.focus;
 
         let mut session = DiffSession::new(snapshot_view, focus, snapshot_id, source_id);
+        session.merge = merge;
         session.compute_hunks(
             self.documents[&snapshot_id].text(),
             self.documents[&source_id].text(),
@@ -120,7 +142,6 @@ impl Editor {
         self.focus(focus);
         self.diff_sessions.push(session);
         self.sync_diff_scroll(focus);
-        Ok(())
     }
 
     pub fn end_git_diff(&mut self, view_id: ViewId) -> Option<ViewId> {

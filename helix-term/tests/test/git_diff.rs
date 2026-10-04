@@ -37,6 +37,449 @@ fn repository() -> anyhow::Result<tempfile::TempDir> {
     Ok(repo)
 }
 
+fn merge_repository(operation: &str, add_add: bool) -> anyhow::Result<tempfile::TempDir> {
+    let repo = tempfile::tempdir()?;
+    git(repo.path(), &["init", "-b", "main"])?;
+    git(repo.path(), &["config", "core.autocrlf", "false"])?;
+    git(repo.path(), &["config", "merge.conflictStyle", "diff3"])?;
+    std::fs::write(repo.path().join("other.txt"), "other\n")?;
+    let file = repo.path().join("example.txt");
+    if !add_add {
+        std::fs::write(&file, "header\nbase\nfooter\n")?;
+    }
+    git(repo.path(), &["add", "."])?;
+    git(repo.path(), &["commit", "-m", "base"])?;
+    git(repo.path(), &["checkout", "-b", "incoming"])?;
+    std::fs::write(&file, "header\ntheirs\nfooter\n")?;
+    git(repo.path(), &["add", "."])?;
+    git(repo.path(), &["commit", "-m", "incoming"])?;
+    git(repo.path(), &["checkout", "main"])?;
+    std::fs::write(&file, "header\nours\nfooter\n")?;
+    git(repo.path(), &["add", "."])?;
+    git(repo.path(), &["commit", "-m", "local"])?;
+    assert!(git(repo.path(), &[operation, "incoming"]).is_err());
+    Ok(repo)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_resolutions_are_undoable_and_never_stage() -> anyhow::Result<()> {
+    let repo = merge_repository("merge", false)?;
+    let file = repo.path().join("example.txt");
+    let original = std::fs::read_to_string(&file)?;
+    let index_before = std::fs::read(repo.path().join(".git/index"))?;
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    let view_id = app.editor.tree.focus;
+    let document_id = app.editor.tree.get(view_id).doc;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some("iUNSAVED<esc>:merge<ret>:merge<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(app.editor.tree.focus, view_id);
+                    assert_eq!(app.editor.tree.views().count(), 2);
+                    let session = &app.editor.diff_sessions[0];
+                    assert!(session.merge.is_some());
+                    assert!(
+                        app.editor.tree.get(session.view_a()).area.x
+                            > app.editor.tree.get(view_id).area.x
+                    );
+                    let reference = &app.editor.documents[&session.doc_a()];
+                    assert!(reference.readonly);
+                    assert_eq!(reference.text().to_string(), "header\ntheirs\nfooter\n");
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        format!("UNSAVED{original}")
+                    );
+                }),
+            ),
+            (
+                Some("]g:merge-ours<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        "UNSAVEDheader\nours\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some("u"),
+                Some(&|app| {
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        format!("UNSAVED{original}")
+                    );
+                }),
+            ),
+            (
+                Some("gg]g:merge-theirs<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        "UNSAVEDheader\ntheirs\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some("ugg]g:merge-both<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        "UNSAVEDheader\nours\ntheirs\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some(":merge-off<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert!(app.editor.diff_sessions.is_empty());
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert!(app.editor.documents[&document_id].is_modified());
+                    assert!(app
+                        .editor
+                        .documents()
+                        .all(|document| document.git_snapshot.is_none()));
+                }),
+            ),
+            (Some(":qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await?;
+    assert_eq!(std::fs::read_to_string(&file)?, original);
+    assert_eq!(std::fs::read(repo.path().join(".git/index"))?, index_before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_references_ignore_diff_base_and_are_readonly() -> anyhow::Result<()> {
+    let repo = merge_repository("merge", false)?;
+    let file = repo.path().join("example.txt");
+    let original = std::fs::read_to_string(&file)?;
+    let destination = repo.path().join("must-not-exist.txt");
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>:merge-show ours<ret>:diff-base HEAD~1<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    let session = &app.editor.diff_sessions[0];
+                    assert_eq!(
+                        app.editor.documents[&session.doc_a()].text().to_string(),
+                        "header\nours\nfooter\n"
+                    );
+                    assert_eq!(
+                        app.editor.documents[&session.doc_b()].text().to_string(),
+                        original
+                    );
+                }),
+            ),
+            (
+                Some(":merge-show base<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_a()]
+                            .text()
+                            .to_string(),
+                        "header\nbase\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some(&format!(
+                    ":merge-show theirs<ret><C-w>wiedit<esc>:write! {}<ret>",
+                    destination.display()
+                )),
+                Some(&|app| {
+                    let session = &app.editor.diff_sessions[0];
+                    assert_eq!(
+                        app.editor.documents[&session.doc_a()].text().to_string(),
+                        "header\ntheirs\nfooter\n"
+                    );
+                    assert!(!destination.exists());
+                }),
+            ),
+            (
+                Some(":merge-ours<ret>:diffput<ret>"),
+                Some(&|app| {
+                    assert_eq!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_b()]
+                            .text()
+                            .to_string(),
+                        original
+                    );
+                }),
+            ),
+            (
+                Some("]g"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    let session = &app.editor.diff_sessions[0];
+                    assert_eq!(app.editor.tree.focus, session.view_b());
+                }),
+            ),
+            (
+                Some(":diffget<ret>:diff HEAD<ret>"),
+                Some(&|app| {
+                    assert!(app.editor.diff_sessions[0].merge.is_some());
+                    assert_eq!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_b()]
+                            .text()
+                            .to_string(),
+                        original
+                    );
+                }),
+            ),
+            (
+                Some(&format!(
+                    ":open {}<ret>",
+                    repo.path().join("other.txt").display()
+                )),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert!(app.editor.diff_sessions.is_empty());
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert!(app
+                        .editor
+                        .documents()
+                        .all(|document| document.git_snapshot.is_none()));
+                }),
+            ),
+            (Some(":qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_reads_index_stages_during_rebase() -> anyhow::Result<()> {
+    let repo = merge_repository("rebase", false)?;
+    let file = repo.path().join("example.txt");
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>:merge-show ours<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_a()]
+                            .text()
+                            .to_string(),
+                        "header\ntheirs\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some(":merge-show theirs<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_a()]
+                            .text()
+                            .to_string(),
+                        "header\nours\nfooter\n"
+                    );
+                }),
+            ),
+            (Some(":merge-off<ret>:qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_add_add_has_no_base_and_preserves_partial_resolution() -> anyhow::Result<()> {
+    let repo = merge_repository("merge", true)?;
+    let file = repo.path().join("example.txt");
+    std::fs::write(&file, "already resolved manually\n")?;
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    let session = &app.editor.diff_sessions[0];
+                    assert!(session.merge.as_ref().unwrap().base.is_none());
+                    assert_eq!(
+                        app.editor.documents[&session.doc_b()].text().to_string(),
+                        "already resolved manually\n"
+                    );
+                }),
+            ),
+            (
+                Some(":merge-show base<ret>:merge-ours<ret>"),
+                Some(&|app| {
+                    let session = &app.editor.diff_sessions[0];
+                    assert_eq!(
+                        app.editor.documents[&session.doc_b()].text().to_string(),
+                        "already resolved manually\n"
+                    );
+                    assert_eq!(
+                        app.editor.documents[&session.doc_a()].text().to_string(),
+                        "header\ntheirs\nfooter\n"
+                    );
+                }),
+            ),
+            (Some(":merge-off<ret>:qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_closing_views_preserves_unsaved_results() -> anyhow::Result<()> {
+    let repo = merge_repository("merge", false)?;
+    let file = repo.path().join("example.txt");
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>]g:merge-ours<ret>:quit<ret>"),
+                Some(&|app| {
+                    assert_eq!(app.editor.tree.views().count(), 2);
+                    assert!(app.editor.diff_sessions[0].merge.is_some());
+                    assert!(
+                        app.editor.documents[&app.editor.diff_sessions[0].doc_b()].is_modified()
+                    );
+                }),
+            ),
+            (
+                Some("<C-w>w:quit<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert!(app.editor.diff_sessions.is_empty());
+                    assert!(app
+                        .editor
+                        .documents()
+                        .all(|document| document.git_snapshot.is_none()));
+                    assert_eq!(
+                        app.editor.documents[&app.editor.tree.get(app.editor.tree.focus).doc]
+                            .text()
+                            .to_string(),
+                        "header\nours\nfooter\n"
+                    );
+                }),
+            ),
+            (
+                Some(":merge<ret><C-w>w:buffer-close<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert!(app.editor.diff_sessions.is_empty());
+                    assert!(app
+                        .editor
+                        .documents()
+                        .all(|document| document.git_snapshot.is_none()));
+                }),
+            ),
+            (Some(":merge<ret>:qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_navigation_and_acceptance_track_current_markers() -> anyhow::Result<()> {
+    let repo = merge_repository("merge", false)?;
+    let file = repo.path().join("example.txt");
+    let first = "<<<<<<< ours\none\n=======\nuno\n>>>>>>> theirs\n";
+    let second = "<<<<<<< ours\ntwo\n||||||| base\nold\n=======\ndos\n>>>>>>> theirs\n";
+    std::fs::write(&file, format!("header\n{first}middle\n{second}end\n"))?;
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    let document_id = app.editor.tree.get(app.editor.tree.focus).doc;
+    let malformed = std::cell::RefCell::new(String::new());
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>2]g:merge-theirs<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        format!("header\n{first}middle\ndos\nend\n")
+                    );
+                }),
+            ),
+            (
+                Some("[g:merge-ours<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        "header\none\nmiddle\ndos\nend\n"
+                    );
+                }),
+            ),
+            (
+                Some("ugg]gxd"),
+                Some(&|app| {
+                    malformed.replace(app.editor.documents[&document_id].text().to_string());
+                }),
+            ),
+            (
+                Some(":merge-both<ret>"),
+                Some(&|app| {
+                    assert!(app.editor.get_status().unwrap().0.contains("marker"));
+                    assert_eq!(
+                        app.editor.documents[&document_id].text().to_string(),
+                        *malformed.borrow()
+                    );
+                }),
+            ),
+            (Some(":qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_rejects_unconflicted_files_without_opening_views() -> anyhow::Result<()> {
+    let repo = repository()?;
+    let file = repo.path().join("example.txt");
+    let mut app = AppBuilder::new().with_file(&file, None).build()?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (
+                Some(":merge<ret>"),
+                Some(&|app| {
+                    assert!(app.editor.diff_sessions.is_empty());
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                    assert!(app
+                        .editor
+                        .get_status()
+                        .unwrap()
+                        .0
+                        .contains("no unresolved Git index entries"));
+                }),
+            ),
+            (Some(":qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn current_buffer_diff_preserves_unsaved_edits_selection_and_view() -> anyhow::Result<()> {
     let repo = repository()?;

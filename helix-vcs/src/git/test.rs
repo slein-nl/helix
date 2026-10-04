@@ -164,6 +164,62 @@ fn changed_files_preserve_merge_conflicts() {
     let changes = changes.into_inner();
     assert_eq!(changes.len(), 1);
     assert!(matches!(&changes[0], crate::FileChange::Conflict { path } if path == &file));
+    let index_before = std::fs::read(temp_git.path().join(".git/index")).unwrap();
+    let stages = git::conflict_stages(&repo, &file).unwrap();
+    assert_eq!(stages.base.as_deref(), Some(b"base\n".as_slice()));
+    assert_eq!(stages.ours.as_deref(), Some(b"main\n".as_slice()));
+    assert_eq!(stages.theirs.as_deref(), Some(b"side\n".as_slice()));
+    assert_eq!(
+        std::fs::read(temp_git.path().join(".git/index")).unwrap(),
+        index_before
+    );
+}
+
+#[test]
+fn conflict_stages_distinguish_missing_from_empty_and_reject_binary() {
+    for (ours, theirs) in [
+        (None, Some(b"theirs\n".as_slice())),
+        (Some(b"ours\n".as_slice()), None),
+        (Some(b"".as_slice()), Some(b"theirs\n".as_slice())),
+        (Some(b"ours\0".as_slice()), Some(b"theirs\0".as_slice())),
+    ] {
+        let temp_git = empty_git_repo();
+        let file = temp_git.path().join("file.txt");
+        std::fs::write(&file, b"base\n").unwrap();
+        create_commit(temp_git.path(), true);
+        exec_git_cmd("checkout -b side", temp_git.path());
+        if let Some(bytes) = theirs {
+            std::fs::write(&file, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+        }
+        create_commit(temp_git.path(), true);
+        exec_git_cmd("checkout main", temp_git.path());
+        if let Some(bytes) = ours {
+            std::fs::write(&file, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+        }
+        create_commit(temp_git.path(), true);
+        let merge = Command::new("git")
+            .args(["merge", "side"])
+            .current_dir(temp_git.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        let repo = git::open_repo(temp_git.path(), false).unwrap();
+        let stages = git::conflict_stages(&repo, &file);
+        if ours.is_some_and(|bytes| bytes.contains(&0)) {
+            assert!(stages.unwrap_err().to_string().contains("Binary"));
+        } else {
+            let stages = stages.unwrap();
+            assert_eq!(stages.ours.as_deref(), ours);
+            assert_eq!(stages.theirs.as_deref(), theirs);
+            assert_eq!(stages.base.as_deref(), Some(b"base\n".as_slice()));
+        }
+    }
 }
 
 #[test]

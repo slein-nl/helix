@@ -110,6 +110,7 @@ fn word_token_char_starts(text: &str) -> Vec<usize> {
 /// scroll synchronization and alignment.
 #[derive(Debug)]
 pub struct DiffSession {
+    pub merge: Option<crate::merge::MergeSession>,
     view_a: ViewId,
     view_b: ViewId,
     doc_a: DocumentId,
@@ -129,6 +130,7 @@ pub struct DiffSession {
 impl DiffSession {
     pub fn new(view_a: ViewId, view_b: ViewId, doc_a: DocumentId, doc_b: DocumentId) -> Self {
         Self {
+            merge: None,
             view_a,
             view_b,
             doc_a,

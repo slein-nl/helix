@@ -17,6 +17,13 @@ mod status;
 
 pub use status::FileChange;
 
+#[derive(Debug)]
+pub struct ConflictStages {
+    pub base: Option<Vec<u8>>,
+    pub ours: Option<Vec<u8>>,
+    pub theirs: Option<Vec<u8>>,
+}
+
 /// Contains all active diff providers. Diff providers are compiled in via features. Currently
 /// only `git` is supported.
 #[derive(Default, Clone)]
@@ -65,6 +72,12 @@ impl DiffProviderRegistry {
         self.provider_for(file)
             .context("No Git repository available for this file")?
             .get_diff_base(file, revision)
+    }
+
+    pub fn conflict_stages(&self, file: &Path) -> Result<ConflictStages> {
+        self.provider_for(file)
+            .context("No Git repository available for this file")?
+            .conflict_stages(file)
     }
 
     pub fn set_diff_revision(&mut self, path: &Path, revision: &str) -> Result<()> {
@@ -289,6 +302,13 @@ pub enum DiffProvider {
 
 #[cfg_attr(not(feature = "git"), allow(unused))]
 impl DiffProvider {
+    fn conflict_stages(&self, file: &Path) -> Result<ConflictStages> {
+        match *self {
+            #[cfg(feature = "git")]
+            Self::Git { ref repo, .. } => git::conflict_stages(repo, file),
+        }
+    }
+
     fn get_diff_base(&self, file: &Path, revision: &str) -> Result<Vec<u8>> {
         // We need the */ref else we're matching on a reference and Rust considers all references
         // inhabited. In our case

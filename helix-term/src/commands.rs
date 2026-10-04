@@ -4307,6 +4307,19 @@ fn goto_prev_change(cx: &mut Context) {
 }
 
 fn goto_next_change_impl(cx: &mut Context, direction: Direction) {
+    if cx
+        .editor
+        .diff_session_for(cx.editor.tree.focus)
+        .is_some_and(|session| session.merge.is_some())
+    {
+        let count = cx.count();
+        cx.editor.apply_motion(move |editor| {
+            if let Err(error) = editor.goto_merge_conflict(direction == Direction::Forward, count) {
+                editor.set_error(error.to_string());
+            }
+        });
+        return;
+    }
     let count = cx.count() as u32 - 1;
     let motion = move |editor: &mut Editor| {
         let view_id = editor.tree.focus;

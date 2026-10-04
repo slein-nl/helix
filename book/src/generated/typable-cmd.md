@@ -87,6 +87,12 @@
 | `:pipe`, `:\|` | Pipe each selection to the shell command. |
 | `:pipe-to` | Pipe each selection to the shell command, ignoring output. |
 | `:run-shell-command`, `:sh`, `:!` | Run a shell command |
+| `:merge` | Open the current conflicted file in two-pane merge mode; keep the editable result on the left. |
+| `:merge-show` | Show ours, theirs, or base in the read-only merge reference pane. |
+| `:merge-ours` | Resolve the conflict under the cursor using its ours section. |
+| `:merge-theirs` | Resolve the conflict under the cursor using its theirs section. |
+| `:merge-both` | Resolve the conflict under the cursor using ours followed by theirs. |
+| `:merge-off` | Close the merge reference pane without discarding edits or staging the file. |
 | `:diff` | Compare the current buffer against the repository's Git comparison base (HEAD by default). An optional revision also updates the gutters and changed-file picker. |
 | `:diff-base` | Show or set the current repository's Git comparison revision for gutters, Git diff sessions, and the changed-file picker. Use HEAD to reset. |
 | `:diff-open`, `:diffs` | Open two files side-by-side in diff mode with aligned hunks. Each path accepts a file:line or file:line:col suffix. |

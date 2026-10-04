@@ -64,6 +64,7 @@ use arc_swap::{
 };
 
 mod diff;
+mod merge;
 
 pub const DIR_STACK_CAP: usize = 10;
 pub const DEFAULT_AUTO_SAVE_DELAY: u64 = 3000;
@@ -2162,6 +2163,18 @@ impl Editor {
     }
 
     pub fn close(&mut self, id: ViewId) {
+        if !self.tree.contains(id) {
+            return;
+        }
+        if self
+            .diff_session_for(id)
+            .is_some_and(|session| session.merge.is_some())
+        {
+            let source = self.end_git_diff(id).unwrap();
+            if source != id {
+                return;
+            }
+        }
         // Remove selections for the closed view on all documents.
         for doc in self.documents_mut() {
             doc.remove_view(id);
@@ -2183,6 +2196,19 @@ impl Editor {
         if !force && doc.is_modified() {
             return Err(CloseError::BufferModified(doc.display_name().into_owned()));
         }
+
+        let merge_views: Vec<_> = self
+            .diff_sessions
+            .iter()
+            .filter(|session| session.merge.is_some() && session.contains_doc(doc_id))
+            .map(|session| session.view_b())
+            .collect();
+        for view_id in merge_views {
+            self.end_git_diff(view_id);
+        }
+        let Some(doc) = self.documents.get(&doc_id) else {
+            return Ok(());
+        };
 
         if let Some(path) = doc.path() {
             self.diff_providers.remove(path);
