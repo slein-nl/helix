@@ -1928,7 +1928,23 @@ impl Editor {
         }
     }
 
-    fn replace_document_in_view(&mut self, current_view: ViewId, doc_id: DocumentId) {
+    fn replace_document_in_view(&mut self, current_view: ViewId, doc_id: DocumentId) -> ViewId {
+        let paired_view = self.diff_session_for(current_view).and_then(|session| {
+            if self.documents[&session.doc_a()].git_snapshot.is_none() {
+                return None;
+            }
+            if doc_id == session.doc_a() {
+                Some(session.view_a())
+            } else if doc_id == session.doc_b() {
+                Some(session.view_b())
+            } else {
+                None
+            }
+        });
+        if let Some(view_id) = paired_view.filter(|view_id| *view_id != current_view) {
+            self.focus(view_id);
+            return view_id;
+        }
         let current_view = if self.tree.get(current_view).doc != doc_id {
             let view = self.end_git_diff(current_view).unwrap_or(current_view);
             self.diff_sessions
@@ -1947,7 +1963,8 @@ impl Editor {
         view.sync_changes(doc);
         doc.mark_as_focused();
 
-        view.ensure_cursor_in_view(doc, scrolloff)
+        view.ensure_cursor_in_view(doc, scrolloff);
+        current_view
     }
 
     pub fn switch(&mut self, id: DocumentId, action: Action) {
@@ -2807,7 +2824,7 @@ impl Editor {
         }
     }
 
-    fn jump_to(&mut self, view_id: ViewId, dest_doc_id: DocumentId, mut selection: Selection) {
+    fn jump_to(&mut self, mut view_id: ViewId, dest_doc_id: DocumentId, mut selection: Selection) {
         let view = view_mut!(self, view_id);
         let old_doc_id = view.doc;
         if old_doc_id != dest_doc_id {
@@ -2816,13 +2833,14 @@ impl Editor {
                 let text = new_doc.text().slice(..);
                 selection = selection.map(transaction.changes()).ensure_invariants(text);
             }
-            self.replace_document_in_view(view_id, dest_doc_id);
+            view_id = self.replace_document_in_view(view_id, dest_doc_id);
             dispatch(DocumentFocusLost {
                 editor: self,
                 doc: old_doc_id,
             });
         }
-        let (view, doc) = current!(self);
+        let view = self.tree.get(view_id);
+        let doc = doc_mut!(self, &dest_doc_id);
         doc.set_selection(view_id, selection);
         view.ensure_cursor_in_view_center(doc, self.config.load().scrolloff);
     }

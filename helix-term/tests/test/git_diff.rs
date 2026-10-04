@@ -62,6 +62,122 @@ fn merge_repository(operation: &str, add_add: bool) -> anyhow::Result<tempfile::
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn comparison_buffer_navigation_keeps_both_panes() -> anyhow::Result<()> {
+    for command in [":diff", ":merge"] {
+        let repo = merge_repository("merge", false)?;
+        let file = repo.path().join("example.txt");
+        let mut app = AppBuilder::new().with_file(&file, None).build()?;
+        let source_view = app.editor.tree.focus;
+        let source_id = app.editor.tree.get(source_view).doc;
+        test_key_sequences(
+            &mut app,
+            vec![
+                (
+                    Some(&format!("iUNSAVED<esc>{command}<ret>gn")),
+                    Some(&|app| {
+                        helpers::assert_status_not_error(&app.editor);
+                        assert_eq!(app.editor.tree.views().count(), 2);
+                        let session = &app.editor.diff_sessions[0];
+                        assert_eq!(app.editor.tree.focus, session.view_a());
+                        assert_eq!(session.view_b(), source_view);
+                        assert_eq!(session.doc_b(), source_id);
+                        assert!(app.editor.documents[&session.doc_a()].readonly);
+                        assert!(app.editor.documents[&source_id].is_modified());
+                    }),
+                ),
+                (
+                    Some("gp<C-w>l<C-w>hgn"),
+                    Some(&|app| {
+                        helpers::assert_status_not_error(&app.editor);
+                        assert_eq!(app.editor.tree.views().count(), 2);
+                        assert_eq!(app.editor.diff_sessions.len(), 1);
+                        let session = &app.editor.diff_sessions[0];
+                        assert_eq!(app.editor.tree.focus, session.view_a());
+                        assert!(app.editor.documents[&source_id]
+                            .text()
+                            .to_string()
+                            .starts_with("UNSAVED"));
+                    }),
+                ),
+                (Some(":diff-off<ret>:qa!<ret>"), None),
+            ],
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comparison_jumps_use_the_surviving_view() -> anyhow::Result<()> {
+    for merge in [false, true] {
+        let repo = merge_repository("merge", false)?;
+        let file = repo.path().join("example.txt");
+        let mut app = AppBuilder::new().with_file(&file, None).build()?;
+        let source_view = app.editor.tree.focus;
+        let source_id = app.editor.tree.get(source_view).doc;
+        if merge {
+            app.editor.open_merge()?;
+        } else {
+            app.editor.open_git_diff(None)?;
+        }
+        let session = &app.editor.diff_sessions[0];
+        let snapshot_view = session.view_a();
+        let snapshot_id = session.doc_a();
+
+        for (origin, destination, document_id, position) in [
+            (source_view, snapshot_view, snapshot_id, 1),
+            (snapshot_view, source_view, source_id, 2),
+        ] {
+            let document = app.editor.documents.get_mut(&document_id).unwrap();
+            app.editor
+                .tree
+                .get_mut(origin)
+                .push_jump(document, (document_id, Selection::point(position)));
+            app.editor.jump_backward(origin, 1);
+            assert_eq!(app.editor.tree.focus, destination);
+            assert_eq!(app.editor.tree.views().count(), 2);
+            assert_eq!(app.editor.diff_sessions.len(), 1);
+            let document = &app.editor.documents[&document_id];
+            assert_eq!(
+                document
+                    .selection(destination)
+                    .primary()
+                    .cursor(document.text().slice(..)),
+                position
+            );
+        }
+
+        let other_id = app.editor.open(
+            &repo.path().join("other.txt"),
+            helix_view::editor::Action::Load,
+        )?;
+        app.editor.focus(snapshot_view);
+        let document = app.editor.documents.get_mut(&other_id).unwrap();
+        app.editor
+            .tree
+            .get_mut(snapshot_view)
+            .push_jump(document, (other_id, Selection::point(3)));
+        app.editor.jump_backward(snapshot_view, 1);
+        assert_eq!(app.editor.tree.focus, source_view);
+        assert_eq!(app.editor.tree.views().count(), 1);
+        assert_eq!(app.editor.tree.get(source_view).doc, other_id);
+        assert!(app.editor.diff_sessions.is_empty());
+        assert!(!app.editor.documents.contains_key(&snapshot_id));
+        let document = &app.editor.documents[&other_id];
+        assert_eq!(
+            document
+                .selection(source_view)
+                .primary()
+                .cursor(document.text().slice(..)),
+            3
+        );
+        test_key_sequences(&mut app, vec![(Some(":qa!<ret>"), None)], true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn merge_resolutions_are_undoable_and_never_stage() -> anyhow::Result<()> {
     let repo = merge_repository("merge", false)?;
     let file = repo.path().join("example.txt");
