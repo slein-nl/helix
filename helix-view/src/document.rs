@@ -160,6 +160,7 @@ pub struct Document {
     pub inlay_hints_oudated: bool,
 
     path: Option<PathBuf>,
+    pub git_snapshot: Option<(PathBuf, String)>,
     relative_path: OnceLock<Option<PathBuf>>,
     /// Lazily-computed workspace root for this document (the ancestor that contains a `.git` /
     /// `.svn` / `.jj` / `.helix`). Avoids per-call `find_workspace_in` ancestor walks for hot
@@ -734,6 +735,7 @@ impl Document {
             id: DocumentId::default(),
             active_snippet: None,
             path: None,
+            git_snapshot: None,
             relative_path: OnceLock::new(),
             workspace_root: OnceLock::new(),
             encoding,
@@ -1003,6 +1005,10 @@ impl Document {
         impl Future<Output = Result<DocumentSavedEvent, anyhow::Error>> + 'static + Send,
         anyhow::Error,
     > {
+        anyhow::ensure!(
+            self.git_snapshot.is_none(),
+            "Git comparison buffers are read-only"
+        );
         log::debug!(
             "submitting save of doc '{:?}'",
             self.path().map(|path| path.to_string_lossy())
@@ -1459,6 +1465,9 @@ impl Document {
     ) -> bool {
         use helix_core::Assoc;
 
+        if self.git_snapshot.is_some() && !transaction.changes().is_empty() {
+            return false;
+        }
         let old_doc = self.text().clone();
         let changes = transaction.changes();
         if !changes.apply(&mut self.text) {
@@ -1650,6 +1659,9 @@ impl Document {
         view_id: ViewId,
         emit_lsp_notification: bool,
     ) -> bool {
+        if self.git_snapshot.is_some() && !transaction.changes().is_empty() {
+            return false;
+        }
         // store the state just before any changes are made. This allows us to undo to the
         // state just before a transaction was applied.
         if self.changes.is_empty() && !transaction.changes().is_empty() {
@@ -1682,6 +1694,9 @@ impl Document {
     }
 
     fn undo_redo_impl(&mut self, view: &mut View, undo: bool) -> bool {
+        if self.git_snapshot.is_some() {
+            return false;
+        }
         if undo {
             self.append_changes_to_history(view);
         } else if !self.changes.is_empty() {
@@ -1767,6 +1782,9 @@ impl Document {
     }
 
     fn earlier_later_impl(&mut self, view: &mut View, uk: UndoKind, earlier: bool) -> bool {
+        if self.git_snapshot.is_some() {
+            return false;
+        }
         if earlier {
             self.append_changes_to_history(view);
         } else if !self.changes.is_empty() {
@@ -1991,6 +2009,31 @@ impl Document {
         self.diff_handle.as_ref()
     }
 
+    pub fn git_snapshot_document(&self, path: PathBuf, revision: String, text: Rope) -> Self {
+        let mut snapshot = Self::from(
+            text,
+            Some((self.encoding, self.has_bom)),
+            self.config.clone(),
+            self.syn_loader.clone(),
+        );
+        snapshot.set_language(self.language.clone(), &self.syn_loader.load());
+        snapshot.git_snapshot = Some((path, revision));
+        snapshot.readonly = true;
+        snapshot
+    }
+
+    pub fn update_git_snapshot(&mut self, text: Rope, revision: String, view: &mut View) {
+        let Some((path, _)) = self.git_snapshot.take() else {
+            return;
+        };
+        let transaction = helix_core::diff::compare_ropes(self.text(), &text);
+        self.apply_temporary(&transaction, view.id);
+        self.append_changes_to_history(view);
+        self.reset_modified();
+        self.git_snapshot = Some((path, revision));
+        self.relative_path.take();
+    }
+
     /// Intialize/updates the differ for this document with a new base.
     pub fn set_diff_base(&mut self, diff_base: Vec<u8>) {
         if let Ok((diff_base, ..)) = from_reader(&mut diff_base.as_slice(), Some(self.encoding)) {
@@ -2111,6 +2154,12 @@ impl Document {
     pub fn relative_path(&self) -> Option<&Path> {
         self.relative_path
             .get_or_init(|| {
+                if let Some((path, revision)) = &self.git_snapshot {
+                    return Some(PathBuf::from(format!(
+                        "{}@{revision}",
+                        helix_stdx::path::get_relative_path(path).display()
+                    )));
+                }
                 self.path
                     .as_ref()
                     .map(|path| helix_stdx::path::get_relative_path(path).to_path_buf())
@@ -2135,6 +2184,19 @@ impl Document {
     pub fn display_name(&self) -> Cow<'_, str> {
         self.relative_path()
             .map_or_else(|| SCRATCH_BUFFER_NAME.into(), |path| path.to_string_lossy())
+    }
+
+    pub fn display_base_name(&self) -> Cow<'_, str> {
+        if let Some((path, revision)) = &self.git_snapshot {
+            return format!(
+                "{}@{revision}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+            .into();
+        }
+        self.path()
+            .and_then(|path| path.file_name())
+            .map_or_else(|| SCRATCH_BUFFER_NAME.into(), |name| name.to_string_lossy())
     }
 
     // transact(Fn) ?

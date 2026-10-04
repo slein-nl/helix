@@ -63,6 +63,8 @@ use arc_swap::{
     ArcSwap,
 };
 
+mod diff;
+
 pub const DIR_STACK_CAP: usize = 10;
 pub const DEFAULT_AUTO_SAVE_DELAY: u64 = 3000;
 
@@ -1926,6 +1928,14 @@ impl Editor {
     }
 
     fn replace_document_in_view(&mut self, current_view: ViewId, doc_id: DocumentId) {
+        let current_view = if self.tree.get(current_view).doc != doc_id {
+            let view = self.end_git_diff(current_view).unwrap_or(current_view);
+            self.diff_sessions
+                .retain(|session| !session.contains_view(view));
+            view
+        } else {
+            current_view
+        };
         let scrolloff = self.config().scrolloff;
         let view = self.tree.get_mut(current_view);
 
@@ -1960,6 +1970,7 @@ impl Editor {
                 let remove_empty_scratch = !doc.is_modified()
                     // If the buffer has no path and is not modified, it is an empty scratch buffer.
                     && doc.path().is_none()
+                    && doc.git_snapshot.is_none()
                     // If the buffer we are changing to is not this buffer
                     && id != doc.id
                     // Ensure the buffer is not displayed in any other splits.

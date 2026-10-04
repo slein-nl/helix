@@ -28,6 +28,7 @@ gix = { version = "0.85.0", features = [
   "attributes",
   "parallel",
   "status",
+  "revision",
   "max-performance",
   "sha1",
 ], default-features = false, optional = true }

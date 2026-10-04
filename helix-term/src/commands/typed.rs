@@ -2687,6 +2687,35 @@ fn run_shell_command(
     Ok(())
 }
 
+fn diff_git(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.editor.open_git_diff(args.first())?;
+    let path = cx.editor.git_diff_path()?;
+    let revision = cx.editor.diff_providers.diff_revision(&path);
+    cx.editor
+        .set_status(format!("Diff against {revision}; :diff-off to close"));
+    Ok(())
+}
+
+fn diff_base(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let path = cx
+        .editor
+        .git_diff_path()
+        .unwrap_or_else(|_| helix_stdx::env::current_working_dir());
+    if let Some(revision) = args.first() {
+        cx.editor.set_git_diff_revision(&path, revision)?;
+    }
+    let revision = cx.editor.diff_providers.diff_revision(&path);
+    cx.editor
+        .set_status(format!("Git comparison base: {revision}"));
+    Ok(())
+}
+
 fn diff_open(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
@@ -2763,6 +2792,10 @@ fn reset_diff_change(
         });
 
     if let Some((hunks, side, doc_curr_id, doc_partner_id)) = session_info {
+        anyhow::ensure!(
+            cx.editor.documents[&doc_curr_id].git_snapshot.is_none(),
+            "Git comparison buffers are read-only; use :diffput to restore the working buffer"
+        );
         let curr_text = cx.editor.documents[&doc_curr_id].text().clone();
         let partner_text = cx.editor.documents[&doc_partner_id].text().clone();
         let line_ranges: Vec<(usize, usize)> = {
@@ -2870,6 +2903,11 @@ fn diff_put(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> an
         bail!("Not in a diff session");
     };
 
+    anyhow::ensure!(
+        cx.editor.documents[&doc_partner_id].git_snapshot.is_none(),
+        "Git comparison buffers are read-only; use :diffget to restore the working buffer"
+    );
+
     let curr_text = cx.editor.documents[&doc_curr_id].text().clone();
     let partner_text = cx.editor.documents[&doc_partner_id].text().clone();
     let line_ranges: Vec<(usize, usize)> = {
@@ -2910,6 +2948,10 @@ fn diff_off(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> an
     }
 
     let view_id = cx.editor.tree.focus;
+    if cx.editor.end_git_diff(view_id).is_some() {
+        cx.editor.set_status("Git comparison closed");
+        return Ok(());
+    }
     let idx = cx
         .editor
         .diff_sessions
@@ -4209,6 +4251,28 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         signature: SHELL_SIGNATURE,
     },
     TypableCommand {
+        name: "diff",
+        aliases: &[],
+        doc: "Compare the current buffer against the repository's Git comparison base (HEAD by default). An optional revision also updates the gutters and changed-file picker.",
+        fun: diff_git,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "diff-base",
+        aliases: &[],
+        doc: "Show or set the current repository's Git comparison revision for gutters, Git diff sessions, and the changed-file picker. Use HEAD to reset.",
+        fun: diff_base,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
         name: "diff-open",
         aliases: &["diffs"],
         doc: "Open two files side-by-side in diff mode with aligned hunks. Each path accepts a file:line or file:line:col suffix.",
@@ -4244,7 +4308,7 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     TypableCommand {
         name: "diff-off",
         aliases: &["diffoff"],
-        doc: "End the diff session for the current view. Both views continue as independent buffers.",
+        doc: "End the diff session for the current view. Git comparisons close the historical pane; file comparisons leave both buffers open.",
         fun: diff_off,
         completer: CommandCompleter::none(),
         signature: Signature {

@@ -49,6 +49,191 @@ fn empty_git_repo() -> TempDir {
 }
 
 #[test]
+fn comparison_revision_and_registry_lifecycle() {
+    let temp_git = empty_git_repo();
+    let file = temp_git.path().join("file.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    create_commit(temp_git.path(), true);
+    exec_git_cmd("tag baseline", temp_git.path());
+    std::fs::write(&file, "after\n").unwrap();
+    create_commit(temp_git.path(), true);
+
+    let mut registry = crate::DiffProviderRegistry::default();
+    registry.add(&file, true);
+    assert_eq!(registry.diff_base(&file).unwrap(), b"after\n");
+    registry.set_diff_revision(&file, "HEAD~1").unwrap();
+    assert_eq!(registry.diff_base(&file).unwrap(), b"before\n");
+    assert!(registry
+        .set_diff_revision(&file, "missing-revision")
+        .is_err());
+    assert_eq!(registry.diff_revision(&file), "HEAD~1");
+    registry.reload(&file, true);
+    assert_eq!(registry.diff_base(&file).unwrap(), b"before\n");
+    registry.reset();
+    registry.add(&file, true);
+    assert_eq!(registry.diff_revision(&file), "HEAD~1");
+    registry.set_diff_revision(&file, "baseline").unwrap();
+    assert_eq!(registry.diff_base(&file).unwrap(), b"before\n");
+    registry.set_diff_revision(&file, "HEAD").unwrap();
+    assert_eq!(registry.diff_base(&file).unwrap(), b"after\n");
+}
+
+#[test]
+fn comparison_base_missing_file_is_empty() {
+    let temp_git = empty_git_repo();
+    std::fs::write(temp_git.path().join("existing.txt"), "existing\n").unwrap();
+    create_commit(temp_git.path(), true);
+    let file = temp_git.path().join("new file.txt");
+    std::fs::write(&file, "new\n").unwrap();
+    let repo = git::open_repo(temp_git.path(), true).unwrap();
+    assert!(git::get_diff_base_at(&repo, &file, "HEAD")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn comparison_revisions_are_scoped_to_each_repository() {
+    let first = empty_git_repo();
+    let second = empty_git_repo();
+    for repo in [&first, &second] {
+        std::fs::write(repo.path().join("file.txt"), "before\n").unwrap();
+        create_commit(repo.path(), true);
+        std::fs::write(repo.path().join("file.txt"), "after\n").unwrap();
+        create_commit(repo.path(), true);
+    }
+    let mut registry = crate::DiffProviderRegistry::default();
+    let first_file = first.path().join("file.txt");
+    let second_file = second.path().join("file.txt");
+    registry.add(&first_file, true);
+    registry.add(&second_file, true);
+    registry.set_diff_revision(&first_file, "HEAD~1").unwrap();
+    assert_eq!(registry.diff_revision(&second_file), "HEAD");
+    assert_eq!(registry.diff_base(&second_file).unwrap(), b"after\n");
+    assert_eq!(registry.diff_base(&first_file).unwrap(), b"before\n");
+}
+
+#[tokio::test]
+async fn changed_file_picker_uses_the_registry_revision() {
+    let temp_git = empty_git_repo();
+    let file = temp_git.path().join("file.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    create_commit(temp_git.path(), true);
+    std::fs::write(&file, "after\n").unwrap();
+    create_commit(temp_git.path(), true);
+    let mut registry = crate::DiffProviderRegistry::default();
+    registry.add(&file, true);
+    registry.set_diff_revision(&file, "HEAD~1").unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    registry.for_each_changed_file(temp_git.path().into(), move |change| {
+        sender.send(change).is_ok()
+    });
+    let change = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(change, crate::FileChange::Modified { path } if path == file));
+    assert!(receiver.recv().await.is_none());
+}
+
+#[test]
+fn changed_files_preserve_merge_conflicts() {
+    let temp_git = empty_git_repo();
+    let file = temp_git.path().join("file.txt");
+    std::fs::write(&file, "base\n").unwrap();
+    create_commit(temp_git.path(), true);
+    exec_git_cmd("checkout -b side", temp_git.path());
+    std::fs::write(&file, "side\n").unwrap();
+    create_commit(temp_git.path(), true);
+    exec_git_cmd("checkout main", temp_git.path());
+    std::fs::write(&file, "main\n").unwrap();
+    create_commit(temp_git.path(), true);
+    let merge = Command::new("git")
+        .args(["merge", "side"])
+        .current_dir(temp_git.path())
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let repo = git::open_repo(temp_git.path(), true).unwrap();
+    let changes = std::cell::RefCell::new(Vec::new());
+    git::for_each_changed_file(&repo, "HEAD~1", |change| {
+        changes.borrow_mut().push(change.unwrap());
+        true
+    })
+    .unwrap();
+    let changes = changes.into_inner();
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(&changes[0], crate::FileChange::Conflict { path } if path == &file));
+}
+
+#[test]
+fn changed_files_compare_revision_to_worktree_without_touching_index() {
+    let temp_git = empty_git_repo();
+    let file = temp_git.path().join("file.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    create_commit(temp_git.path(), true);
+    std::fs::write(&file, "committed\n").unwrap();
+    create_commit(temp_git.path(), true);
+    std::fs::write(&file, "staged\n").unwrap();
+    exec_git_cmd("add file.txt", temp_git.path());
+    let index_path = temp_git.path().join(".git/index");
+    let original_index = std::fs::read(&index_path).unwrap();
+    let repo = git::open_repo(temp_git.path(), true).unwrap();
+    let changes = std::cell::RefCell::new(Vec::new());
+    git::for_each_changed_file(&repo, "HEAD", |change| {
+        changes.borrow_mut().push(change.unwrap());
+        true
+    })
+    .unwrap();
+    assert_eq!(changes.borrow().len(), 1);
+    assert!(matches!(&changes.borrow()[0], crate::FileChange::Modified { path } if path == &file));
+
+    std::fs::write(&file, "before\n").unwrap();
+    changes.borrow_mut().clear();
+    git::for_each_changed_file(&repo, "HEAD~1", |change| {
+        changes.borrow_mut().push(change.unwrap());
+        true
+    })
+    .unwrap();
+    assert!(changes.borrow().is_empty());
+    assert_eq!(std::fs::read(index_path).unwrap(), original_index);
+}
+
+#[test]
+fn changed_files_include_committed_ignored_additions_and_deletions() {
+    let temp_git = empty_git_repo();
+    let deleted = temp_git.path().join("deleted.txt");
+    std::fs::write(&deleted, "deleted\n").unwrap();
+    std::fs::write(temp_git.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    create_commit(temp_git.path(), true);
+    let added = temp_git.path().join("ignored.txt");
+    std::fs::write(&added, "added\n").unwrap();
+    exec_git_cmd("add -f ignored.txt", temp_git.path());
+    std::fs::remove_file(&deleted).unwrap();
+    create_commit(temp_git.path(), true);
+    let untracked = temp_git.path().join("untracked.txt");
+    std::fs::write(&untracked, "untracked\n").unwrap();
+    let repo = git::open_repo(temp_git.path(), true).unwrap();
+    let changes = std::cell::RefCell::new(Vec::new());
+    git::for_each_changed_file(&repo, "HEAD~1", |change| {
+        changes.borrow_mut().push(change.unwrap());
+        true
+    })
+    .unwrap();
+    let changes = changes.into_inner();
+    assert_eq!(changes.len(), 3);
+    assert!(changes
+        .iter()
+        .any(|change| matches!(change, crate::FileChange::Added { path } if path == &added)));
+    assert!(changes
+        .iter()
+        .any(|change| matches!(change, crate::FileChange::Deleted { path } if path == &deleted)));
+    assert!(changes.iter().any(
+        |change| matches!(change, crate::FileChange::Untracked { path } if path == &untracked)
+    ));
+}
+
+#[test]
 fn missing_file() {
     let temp_git = empty_git_repo();
     let file = temp_git.path().join("file.txt");

@@ -19,6 +19,8 @@ mod test {
     mod command_line;
     mod commands;
     mod diff_mode;
+    #[cfg(feature = "git")]
+    mod git_diff;
     mod movement;
     mod splits;
 }

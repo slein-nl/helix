@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
 use gix::filter::plumbing::driver::apply::Delay;
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,14 +23,38 @@ use crate::FileChange;
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
 pub(super) fn get_diff_base(repo: &ThreadSafeRepository, file: &Path) -> Result<Vec<u8>> {
+    get_diff_base_at(repo, file, "HEAD")
+}
+
+pub(super) fn resolve_revision<'repo>(
+    repo: &'repo Repository,
+    revision: &str,
+) -> Result<Commit<'repo>> {
+    if revision == "HEAD" {
+        return Ok(repo.head_commit()?);
+    }
+    repo.rev_parse_single(revision)?
+        .object()?
+        .peel_to_commit()
+        .with_context(|| format!("Invalid comparison revision: {revision}"))
+}
+
+pub(super) fn get_diff_base_at(
+    repo: &ThreadSafeRepository,
+    file: &Path,
+    revision: &str,
+) -> Result<Vec<u8>> {
     debug_assert!(!file.exists() || file.is_file());
     debug_assert!(file.is_absolute());
     let file = gix::path::realpath(file).context("resolve symlinks")?;
 
     let repo = repo.to_thread_local();
-    let head = repo.head_commit()?;
-    let file_oid = find_file_in_commit(&repo, &head, &file)?;
+    let head = resolve_revision(&repo, revision)?;
+    let Some(file_oid) = find_file_in_commit(&repo, &head, &file)? else {
+        return Ok(Vec::new());
+    };
 
     let file_object = repo.find_object(file_oid)?;
     let data = file_object.detach().data;
@@ -70,9 +95,10 @@ pub(super) fn get_current_head_name(repo: &ThreadSafeRepository) -> Result<Arc<A
 
 pub(super) fn for_each_changed_file(
     repo: &ThreadSafeRepository,
+    revision: &str,
     f: impl Fn(Result<FileChange>) -> bool,
 ) -> Result<()> {
-    status(&repo.to_thread_local(), f)
+    status(&repo.to_thread_local(), revision, f)
 }
 
 pub(super) fn open_repo(path: &Path, trust_full: bool) -> Result<ThreadSafeRepository> {
@@ -131,13 +157,13 @@ pub(super) fn open_repo(path: &Path, trust_full: bool) -> Result<ThreadSafeRepos
 }
 
 /// Emulates the result of running `git status` from the command line.
-fn status(repo: &Repository, f: impl Fn(Result<FileChange>) -> bool) -> Result<()> {
+fn status(repo: &Repository, revision: &str, f: impl Fn(Result<FileChange>) -> bool) -> Result<()> {
     let work_dir = repo
         .workdir()
         .ok_or_else(|| anyhow::anyhow!("working tree not found"))?
         .to_path_buf();
 
-    let status_platform = repo
+    let mut status_platform = repo
         .status(gix::progress::Discard)?
         // Here we discard the `status.showUntrackedFiles` config, as it makes little sense in
         // our case to not list new (untracked) files. We could have respected this config
@@ -151,6 +177,34 @@ fn status(repo: &Repository, f: impl Fn(Result<FileChange>) -> bool) -> Result<(
             limit: 1000,
             ..Default::default()
         }));
+
+    let current_index = repo.index_or_empty()?;
+    let mut added_paths = HashSet::new();
+    let mut conflict_paths = HashSet::new();
+    for entry in current_index.entries() {
+        if entry.stage() != gix::index::entry::Stage::Unconflicted {
+            conflict_paths.insert(work_dir.join(entry.path(&current_index).to_path()?));
+        }
+    }
+    match resolve_revision(repo, revision) {
+        Ok(commit) => {
+            let index = repo.index_from_tree(&commit.tree_id()?)?;
+            let base_paths: HashSet<_> = index
+                .entries()
+                .iter()
+                .map(|entry| entry.path(&index))
+                .collect();
+            for entry in current_index.entries() {
+                let path = entry.path(&current_index);
+                if !base_paths.contains(path) {
+                    added_paths.insert(work_dir.join(path.to_path()?));
+                }
+            }
+            status_platform = status_platform.index(index.into());
+        }
+        Err(_) if revision == "HEAD" && repo.head()?.is_unborn() => {}
+        Err(err) => return Err(err),
+    }
 
     // No filtering based on path
     let empty_patterns = vec![];
@@ -197,8 +251,33 @@ fn status(repo: &Repository, f: impl Fn(Result<FileChange>) -> bool) -> Result<(
             },
             _ => continue,
         };
+        let path = change.path();
+        let is_added = added_paths.remove(path);
+        let change = if conflict_paths.remove(path) {
+            FileChange::Conflict {
+                path: path.to_path_buf(),
+            }
+        } else if is_added && matches!(change, FileChange::Untracked { .. }) {
+            FileChange::Added {
+                path: path.to_path_buf(),
+            }
+        } else {
+            change
+        };
         if !f(Ok(change)) {
-            break;
+            return Ok(());
+        }
+    }
+
+    for path in conflict_paths {
+        added_paths.remove(&path);
+        if !f(Ok(FileChange::Conflict { path })) {
+            return Ok(());
+        }
+    }
+    for path in added_paths {
+        if path.exists() && !f(Ok(FileChange::Added { path })) {
+            return Ok(());
         }
     }
 
@@ -206,19 +285,23 @@ fn status(repo: &Repository, f: impl Fn(Result<FileChange>) -> bool) -> Result<(
 }
 
 /// Finds the object that contains the contents of a file at a specific commit.
-fn find_file_in_commit(repo: &Repository, commit: &Commit, file: &Path) -> Result<ObjectId> {
+fn find_file_in_commit(
+    repo: &Repository,
+    commit: &Commit,
+    file: &Path,
+) -> Result<Option<ObjectId>> {
     let repo_dir = repo.workdir().context("repo has no worktree")?;
     let rel_path = file.strip_prefix(repo_dir)?;
     let tree = commit.tree()?;
-    let tree_entry = tree
-        .lookup_entry_by_path(rel_path)?
-        .context("file is untracked")?;
+    let Some(tree_entry) = tree.lookup_entry_by_path(rel_path)? else {
+        return Ok(None);
+    };
     match tree_entry.mode().kind() {
         // not a file, everything is new, do not show diff
         mode @ (EntryKind::Tree | EntryKind::Commit | EntryKind::Link) => {
             bail!("entry at {} is not a file but a {mode:?}", file.display())
         }
         // found a file
-        EntryKind::Blob | EntryKind::BlobExecutable => Ok(tree_entry.object_id()),
+        EntryKind::Blob | EntryKind::BlobExecutable => Ok(Some(tree_entry.object_id())),
     }
 }

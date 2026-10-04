@@ -2,7 +2,7 @@
 //! Currently `git` is the only supported provider for diffs, but this architecture allows
 //! for other providers to be added in the future.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
@@ -33,6 +33,7 @@ pub struct DiffProviderRegistry {
     /// Note: it *could* happen that a provider for a path is changed without the number of
     /// associated files changing, e.g deleting a .git/ and initializing a .jj/ repo.
     counters: HashMap<Arc<Path>, u32>,
+    revisions: HashMap<Arc<Path>, String>,
 }
 
 /// Diff-related methods
@@ -40,13 +41,45 @@ impl DiffProviderRegistry {
     /// Get the given file from the VCS. This provides the unedited document as a "base"
     /// for a diff to be created.
     pub fn get_diff_base(&self, file: &Path) -> Option<Vec<u8>> {
-        match self.provider_for(file)?.get_diff_base(file) {
+        match self.diff_base(file) {
             Ok(diff_base) => Some(diff_base),
             Err(err) => {
                 log::debug!("{err:#?}");
                 log::debug!("failed to open diff base for {}", file.display());
                 None
             }
+        }
+    }
+
+    pub fn diff_revision(&self, path: &Path) -> &str {
+        get_possible_provider(path)
+            .and_then(|(root, _)| self.revisions.get(root))
+            .map_or("HEAD", String::as_str)
+    }
+
+    pub fn diff_base(&self, file: &Path) -> Result<Vec<u8>> {
+        self.diff_base_at(file, self.diff_revision(file))
+    }
+
+    pub fn diff_base_at(&self, file: &Path, revision: &str) -> Result<Vec<u8>> {
+        self.provider_for(file)
+            .context("No Git repository available for this file")?
+            .get_diff_base(file, revision)
+    }
+
+    pub fn set_diff_revision(&mut self, path: &Path, revision: &str) -> Result<()> {
+        self.provider_for(path)
+            .context("No Git repository available for this file")?
+            .validate_revision(revision)?;
+        let (root, _) = get_possible_provider(path).context("No Git repository found")?;
+        self.revisions.insert(Arc::from(root), revision.to_owned());
+        Ok(())
+    }
+
+    pub fn same_repository(&self, first: &Path, second: &Path) -> bool {
+        match (get_possible_provider(first), get_possible_provider(second)) {
+            (Some((first, _)), Some((second, _))) => first == second,
+            _ => false,
         }
     }
 
@@ -73,7 +106,7 @@ impl DiffProviderRegistry {
             let Some(diff_provider) = self.provider_for(&cwd) else {
                 return;
             };
-            if let Err(err) = diff_provider.for_each_changed_file(&f) {
+            if let Err(err) = diff_provider.for_each_changed_file(self.diff_revision(&cwd), &f) {
                 f(Err(err));
             }
         });
@@ -99,7 +132,7 @@ impl DiffProviderRegistry {
             return;
         };
 
-        let result = match provider {
+        let result: Result<(Arc<Path>, PossibleDiffProvider)> = match provider {
             #[cfg(feature = "git")]
             PossibleDiffProvider::Git => self.add_file_git(repo_path, trust_full),
         };
@@ -175,6 +208,7 @@ impl DiffProviderRegistry {
         let Self {
             providers,
             counters,
+            ..
         } = self;
         providers.clear();
         counters.clear();
@@ -194,6 +228,7 @@ impl DiffProviderRegistry {
         let Self {
             providers,
             counters,
+            ..
         } = self;
         providers.remove(repo_path);
         counters.remove(repo_path);
@@ -254,12 +289,22 @@ pub enum DiffProvider {
 
 #[cfg_attr(not(feature = "git"), allow(unused))]
 impl DiffProvider {
-    fn get_diff_base(&self, file: &Path) -> Result<Vec<u8>> {
+    fn get_diff_base(&self, file: &Path, revision: &str) -> Result<Vec<u8>> {
         // We need the */ref else we're matching on a reference and Rust considers all references
         // inhabited. In our case
         match *self {
             #[cfg(feature = "git")]
-            Self::Git { ref repo, .. } => git::get_diff_base(repo, file),
+            Self::Git { ref repo, .. } => git::get_diff_base_at(repo, file, revision),
+        }
+    }
+
+    fn validate_revision(&self, revision: &str) -> Result<()> {
+        match *self {
+            #[cfg(feature = "git")]
+            Self::Git { ref repo, .. } => {
+                git::resolve_revision(&repo.to_thread_local(), revision)?;
+                Ok(())
+            }
         }
     }
 
@@ -270,10 +315,14 @@ impl DiffProvider {
         }
     }
 
-    fn for_each_changed_file(&self, f: impl Fn(Result<FileChange>) -> bool) -> Result<()> {
+    fn for_each_changed_file(
+        &self,
+        revision: &str,
+        f: impl Fn(Result<FileChange>) -> bool,
+    ) -> Result<()> {
         match *self {
             #[cfg(feature = "git")]
-            Self::Git { ref repo, .. } => git::for_each_changed_file(repo, f),
+            Self::Git { ref repo, .. } => git::for_each_changed_file(repo, revision, f),
         }
     }
 }

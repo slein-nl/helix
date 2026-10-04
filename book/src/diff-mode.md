@@ -4,6 +4,53 @@ Diff mode opens two files side-by-side with hunks aligned. Added lines get a gre
 
 ## Opening a diff
 
+To compare the current file against Git without leaving the editor:
+
+```text
+:diff
+:diff master
+:diff HEAD~3
+```
+
+`:diff` opens a read-only historical buffer on the right and keeps your current
+buffer on the left, including unsaved edits, selections, and undo history.
+The initial comparison revision is `HEAD`. An optional branch, tag, commit ID,
+or revision expression changes the comparison base for the current repository.
+Running `:diff` again refreshes the existing comparison instead of opening more panes.
+Files absent from the selected commit are compared against an empty buffer.
+
+The base is shared by Git gutters, `Space g` (the changed-file picker), and open
+Git diff sessions in the same repository:
+
+```text
+:diff-base master
+:diff-base
+:diff-base HEAD
+```
+
+With no argument, `:diff-base` reports the current base. The setting lasts for
+the editor session and survives buffer reloads. It does not check out a branch,
+change `HEAD`, or modify the Git index. Other repositories keep their own bases.
+The picker compares saved files on disk, including staged and untracked files;
+gutters and side-by-side comparisons also include unsaved buffer edits.
+
+For example, use `:diff-base master`, select a file with `Space g`, then run
+`:diff`. Your bindings for `goto_prev_change` and `goto_next_change` work in
+the comparison. To open the comparison with `Space D`, add:
+
+```toml
+[keys.normal.space]
+D = ":diff"
+```
+
+`:diff-off` closes the historical pane and returns to your working buffer.
+Opening another file in either paired view also ends the Git comparison.
+The historical buffer cannot be edited or written, even with `:write!`.
+Use `:diffget` from the working buffer to restore a hunk from the selected revision,
+or `:diffput` from the historical buffer. These changes can be undone normally.
+
+To compare two files independently of Git, use the commands below.
+
 From the command line:
 
 ```sh
@@ -32,7 +79,9 @@ Use `]g` and `[g` to jump between changed hunks, the same bindings that navigate
 
 ## Ending a diff session
 
-`:diff-off` closes the diff session for the current view. Both buffers stay open as independent documents.
+`:diff-off` closes the diff session for the current view. For Git comparisons,
+the historical pane is closed. For two-file comparisons, both buffers stay open
+as independent documents.
 
 ## Theme keys
 
