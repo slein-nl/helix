@@ -109,7 +109,8 @@
 | `symbol_picker` | Open symbol picker |  |
 | `syntax_symbol_picker` | Open symbol picker from syntax information |  |
 | `lsp_or_syntax_symbol_picker` | Open symbol picker from LSP or syntax information | normal: `` <space>s ``, select: `` <space>s `` |
-| `changed_file_picker` | Open changed file picker | normal: `` <space>g ``, select: `` <space>g `` |
+| `changed_file_picker` | Open changed file picker | normal: `` <space>G ``, select: `` <space>G `` |
+| `changed_file_picker_diff` | Open changed file picker with side-by-side diffs; jump to the first change in newly opened buffers | normal: `` <space>g ``, select: `` <space>g `` |
 | `select_references_to_symbol_under_cursor` | Select symbol references | normal: `` <space>h ``, select: `` <space>h `` |
 | `workspace_symbol_picker` | Open workspace symbol picker |  |
 | `syntax_workspace_symbol_picker` | Open workspace symbol picker from syntax information |  |
@@ -279,22 +280,22 @@
 | `goto_prev_entry` | Goto previous pairing | normal: `` [e ``, select: `` [e `` |
 | `goto_next_paragraph` | Goto next paragraph | normal: `` ]p ``, select: `` ]p `` |
 | `goto_prev_paragraph` | Goto previous paragraph | normal: `` [p ``, select: `` [p `` |
-| `dap_launch` | Launch debug target | normal: `` <space>Gl ``, select: `` <space>Gl `` |
-| `dap_restart` | Restart debugging session | normal: `` <space>Gr ``, select: `` <space>Gr `` |
-| `dap_toggle_breakpoint` | Toggle breakpoint | normal: `` <space>Gb ``, select: `` <space>Gb `` |
-| `dap_continue` | Continue program execution | normal: `` <space>Gc ``, select: `` <space>Gc `` |
-| `dap_pause` | Pause program execution | normal: `` <space>Gh ``, select: `` <space>Gh `` |
-| `dap_step_in` | Step in | normal: `` <space>Gi ``, select: `` <space>Gi `` |
-| `dap_step_out` | Step out | normal: `` <space>Go ``, select: `` <space>Go `` |
-| `dap_next` | Step to next | normal: `` <space>Gn ``, select: `` <space>Gn `` |
-| `dap_variables` | List variables | normal: `` <space>Gv ``, select: `` <space>Gv `` |
-| `dap_terminate` | End debug session | normal: `` <space>Gt ``, select: `` <space>Gt `` |
-| `dap_edit_condition` | Edit breakpoint condition on current line | normal: `` <space>G<C-c> ``, select: `` <space>G<C-c> `` |
-| `dap_edit_log` | Edit breakpoint log message on current line | normal: `` <space>G<C-l> ``, select: `` <space>G<C-l> `` |
-| `dap_switch_thread` | Switch current thread | normal: `` <space>Gst ``, select: `` <space>Gst `` |
-| `dap_switch_stack_frame` | Switch stack frame | normal: `` <space>Gsf ``, select: `` <space>Gsf `` |
-| `dap_enable_exceptions` | Enable exception breakpoints | normal: `` <space>Ge ``, select: `` <space>Ge `` |
-| `dap_disable_exceptions` | Disable exception breakpoints | normal: `` <space>GE ``, select: `` <space>GE `` |
+| `dap_launch` | Launch debug target | normal: `` <space>Bl ``, select: `` <space>Bl `` |
+| `dap_restart` | Restart debugging session | normal: `` <space>Br ``, select: `` <space>Br `` |
+| `dap_toggle_breakpoint` | Toggle breakpoint | normal: `` <space>Bb ``, select: `` <space>Bb `` |
+| `dap_continue` | Continue program execution | normal: `` <space>Bc ``, select: `` <space>Bc `` |
+| `dap_pause` | Pause program execution | normal: `` <space>Bh ``, select: `` <space>Bh `` |
+| `dap_step_in` | Step in | normal: `` <space>Bi ``, select: `` <space>Bi `` |
+| `dap_step_out` | Step out | normal: `` <space>Bo ``, select: `` <space>Bo `` |
+| `dap_next` | Step to next | normal: `` <space>Bn ``, select: `` <space>Bn `` |
+| `dap_variables` | List variables | normal: `` <space>Bv ``, select: `` <space>Bv `` |
+| `dap_terminate` | End debug session | normal: `` <space>Bt ``, select: `` <space>Bt `` |
+| `dap_edit_condition` | Edit breakpoint condition on current line | normal: `` <space>B<C-c> ``, select: `` <space>B<C-c> `` |
+| `dap_edit_log` | Edit breakpoint log message on current line | normal: `` <space>B<C-l> ``, select: `` <space>B<C-l> `` |
+| `dap_switch_thread` | Switch current thread | normal: `` <space>Bst ``, select: `` <space>Bst `` |
+| `dap_switch_stack_frame` | Switch stack frame | normal: `` <space>Bsf ``, select: `` <space>Bsf `` |
+| `dap_enable_exceptions` | Enable exception breakpoints | normal: `` <space>Be ``, select: `` <space>Be `` |
+| `dap_disable_exceptions` | Disable exception breakpoints | normal: `` <space>BE ``, select: `` <space>BE `` |
 | `shell_pipe` | Pipe selections through shell command | normal: `` \| ``, select: `` \| `` |
 | `shell_pipe_to` | Pipe selections into shell command ignoring output | normal: `` <A-\|> ``, select: `` <A-\|> `` |
 | `shell_insert_output` | Insert shell command output before selections | normal: `` ! ``, select: `` ! `` |

@@ -19,7 +19,7 @@ or revision expression changes the comparison base for the current repository.
 Running `:diff` again refreshes the existing comparison instead of opening more panes.
 Files absent from the selected commit are compared against an empty buffer.
 
-The base is shared by Git gutters, `Space g` (the changed-file picker), and open
+The base is shared by Git gutters, both changed-file pickers, and open
 Git diff sessions in the same repository:
 
 ```text
@@ -34,14 +34,27 @@ change `HEAD`, or modify the Git index. Other repositories keep their own bases.
 The picker compares saved files on disk, including staged and untracked files;
 gutters and side-by-side comparisons also include unsaved buffer edits.
 
-For example, use `:diff-base master`, select a file with `Space g`, then run
-`:diff`. Your bindings for `goto_prev_change` and `goto_next_change` work in
+For example, use `:diff-base master`, then select a file with `Space g` to open
+its comparison automatically. Your bindings for `goto_prev_change` and `goto_next_change` work in
 the comparison. To open the comparison with `Space D`, add:
 
 ```toml
 [keys.normal.space]
 D = ":diff"
 ```
+
+`Space g` runs `changed_file_picker_diff`, opening the comparison automatically.
+`Space G` runs the original `changed_file_picker`, opening files without starting
+a comparison or jumping to the first change. Both commands are also available
+from the command palette (`Space ?`). The experimental Debug menu has moved to
+`Space B`.
+
+The diff picker opens the working buffer on the left and its Git comparison
+base on the right. Newly opened buffers jump to the first change. Buffers already
+loaded in the editor are not automatically repositioned; if the buffer is
+visible, ordinary picker selection reuses that view. Picker split actions still
+open a new view. The comparison follows `:diff-base`, and includes unsaved edits
+in existing buffers. Files without textual changes stay at their initial position.
 
 `:diff-off` closes the historical pane and returns to your working buffer.
 Opening another file in either paired view also ends the Git comparison.
@@ -86,7 +99,7 @@ as independent documents.
 ## Resolving Git conflicts
 
 After a merge, rebase, or cherry-pick reports conflicts, open a conflicted file
-with `Space g` and run `:merge`. Your editable result stays on the left, including
+with `Space G` and run `:merge`. Your editable result stays on the left, including
 unsaved edits and any conflicts you have already resolved. The right pane shows
 a read-only reference, initially **theirs**. Opening merge mode never regenerates
 the result file or changes the Git index.

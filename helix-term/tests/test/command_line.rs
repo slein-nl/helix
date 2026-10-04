@@ -3,6 +3,74 @@ use super::*;
 use helix_core::diagnostic::Severity;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn command_palette_opens_pickers() -> anyhow::Result<()> {
+    for command in [
+        "changed_file_picker",
+        "changed_file_picker_diff",
+        "buffer_picker",
+    ] {
+        let mut app = AppBuilder::new().build()?;
+        let document_id = app.editor.tree.get(app.editor.tree.focus).doc;
+        let original = app.editor.documents[&document_id].text().clone();
+        test_key_sequences(
+            &mut app,
+            vec![
+                (Some(&format!("<space>?{command}")), None),
+                (
+                    Some("<ret>"),
+                    Some(&|app| {
+                        helpers::assert_status_not_error(&app.editor);
+                    }),
+                ),
+                (
+                    Some("iSHOULD_NOT_EDIT<esc>"),
+                    Some(&|app| {
+                        assert_eq!(
+                            app.editor.documents[&document_id].text(),
+                            &original,
+                            "{command} should open a picker that consumes typing"
+                        );
+                    }),
+                ),
+                (Some(":qa!<ret>"), None),
+            ],
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_palette_buffer_picker_can_select_a_buffer() -> anyhow::Result<()> {
+    let first = helpers::temp_file_with_contents("first\n")?;
+    let second = helpers::temp_file_with_contents("second\n")?;
+    let mut app = AppBuilder::new().with_file(first.path(), None).build()?;
+    app.editor
+        .open(second.path(), helix_view::editor::Action::Load)?;
+    test_key_sequences(
+        &mut app,
+        vec![
+            (Some("<space>?buffer_picker"), None),
+            (Some("<ret>"), None),
+            (Some(&second.path().to_string_lossy()), None),
+            (
+                Some("<ret>"),
+                Some(&|app| {
+                    helpers::assert_status_not_error(&app.editor);
+                    let view = app.editor.tree.get(app.editor.tree.focus);
+                    assert_eq!(app.editor.documents[&view.doc].path(), Some(second.path()));
+                    assert_eq!(app.editor.tree.views().count(), 1);
+                }),
+            ),
+            (Some(":qa!<ret>"), None),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn history_completion() -> anyhow::Result<()> {
     test_key_sequence(
         &mut AppBuilder::new().build()?,

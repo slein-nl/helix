@@ -62,6 +62,148 @@ fn merge_repository(operation: &str, add_add: bool) -> anyhow::Result<tempfile::
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn diff_picker_open_jumps_to_first_change_using_selected_base() -> anyhow::Result<()> {
+    let repo = repository()?;
+    let file = repo.path().join("example.txt");
+    let mut app = AppBuilder::new().build()?;
+    app.editor.set_git_diff_revision(&file, "HEAD~1")?;
+    app.editor
+        .open_git_diff_file(&file, helix_view::editor::Action::Replace)?;
+    let session = &app.editor.diff_sessions[0];
+    let source = &app.editor.documents[&session.doc_b()];
+    assert_eq!(app.editor.tree.focus, session.view_b());
+    assert_eq!(
+        source
+            .selection(session.view_b())
+            .primary()
+            .cursor_line(source.text().slice(..)),
+        1
+    );
+    assert_eq!(
+        app.editor.documents[&session.doc_a()].text().to_string(),
+        "one\nold\nthree\n"
+    );
+    assert!(
+        app.editor.tree.get(session.view_a()).area.x > app.editor.tree.get(session.view_b()).area.x
+    );
+    assert!(!source.is_modified());
+    test_key_sequences(&mut app, vec![(Some(":qa!<ret>"), None)], true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_picker_open_preserves_existing_buffer_and_selection() -> anyhow::Result<()> {
+    let repo = repository()?;
+    let file = repo.path().join("example.txt");
+    let mut app = AppBuilder::new()
+        .with_file(&file, None)
+        .with_input_text("one\nUNSAVED\n#[|three]#\n")
+        .build()?;
+    let source_view = app.editor.tree.focus;
+    let source_id = app.editor.tree.get(source_view).doc;
+    let selection = app.editor.documents[&source_id]
+        .selection(source_view)
+        .clone();
+    let other = repo.path().join("other.txt");
+    std::fs::write(&other, "other\n")?;
+    app.editor
+        .open(&other, helix_view::editor::Action::VerticalSplit)?;
+    app.editor
+        .open_git_diff_file(&file, helix_view::editor::Action::Replace)?;
+    assert_eq!(app.editor.tree.focus, source_view);
+    assert_eq!(app.editor.tree.views().count(), 3);
+    let source = &app.editor.documents[&source_id];
+    assert_eq!(source.selection(source_view), &selection);
+    assert_eq!(source.text().to_string(), "one\nUNSAVED\nthree\n");
+    assert!(source.is_modified());
+    let snapshot_view = app.editor.diff_sessions[0].view_a();
+    let snapshot_id = app.editor.diff_sessions[0].doc_a();
+    app.editor.focus(snapshot_view);
+    app.editor
+        .documents
+        .get_mut(&snapshot_id)
+        .unwrap()
+        .set_selection(snapshot_view, Selection::point(0));
+    app.editor
+        .open_git_diff_file(&file, helix_view::editor::Action::Replace)?;
+    assert_eq!(app.editor.tree.views().count(), 3);
+    assert_eq!(app.editor.diff_sessions.len(), 1);
+    assert_eq!(
+        app.editor.documents[&source_id].selection(source_view),
+        &selection
+    );
+    test_key_sequences(&mut app, vec![(Some(":qa!<ret>"), None)], true).await?;
+    assert_eq!(std::fs::read_to_string(file)?, "one\nnew\nthree\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_picker_open_handles_missing_and_unchanged_files() -> anyhow::Result<()> {
+    use helix_view::editor::Action;
+
+    for contents in [
+        None,
+        Some(""),
+        Some("one\nnew\n"),
+        Some("one\nnew\nthree\n"),
+    ] {
+        let repo = repository()?;
+        let file = repo.path().join("example.txt");
+        if let Some(contents) = contents {
+            std::fs::write(&file, contents)?;
+        } else {
+            std::fs::remove_file(&file)?;
+        }
+        let index = std::fs::read(repo.path().join(".git/index"))?;
+        let mut app = AppBuilder::new().build()?;
+        app.editor
+            .open_git_diff_file(&file, Action::VerticalSplit)?;
+        let session = &app.editor.diff_sessions[0];
+        let source = &app.editor.documents[&session.doc_b()];
+        assert_eq!(app.editor.tree.views().count(), 3);
+        assert_eq!(
+            source.text().to_string(),
+            contents.unwrap_or(helix_core::NATIVE_LINE_ENDING.as_str())
+        );
+        let cursor = source
+            .selection(session.view_b())
+            .primary()
+            .cursor(source.text().slice(..));
+        assert!(cursor <= source.text().len_chars());
+        assert_eq!(
+            session.hunks().is_empty(),
+            contents == Some("one\nnew\nthree\n")
+        );
+        if contents.is_none() {
+            assert!(!file.exists());
+        }
+        assert_eq!(std::fs::read(repo.path().join(".git/index"))?, index);
+        test_key_sequences(&mut app, vec![(Some(":qa!<ret>"), None)], true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_picker_open_compares_untracked_files_to_empty() -> anyhow::Result<()> {
+    let repo = repository()?;
+    let file = repo.path().join("untracked.txt");
+    std::fs::write(&file, "new file\n")?;
+    let mut app = AppBuilder::new().build()?;
+    app.editor
+        .open_git_diff_file(&file, helix_view::editor::Action::Replace)?;
+    let session = &app.editor.diff_sessions[0];
+    assert_eq!(app.editor.documents[&session.doc_a()].text().len_chars(), 0);
+    let source = &app.editor.documents[&session.doc_b()];
+    assert_eq!(
+        source
+            .selection(session.view_b())
+            .primary()
+            .cursor_line(source.text().slice(..)),
+        0
+    );
+    test_key_sequences(&mut app, vec![(Some(":qa!<ret>"), None)], true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn comparison_buffer_navigation_keeps_both_panes() -> anyhow::Result<()> {
     for command in [":diff", ":merge"] {
         let repo = merge_repository("merge", false)?;

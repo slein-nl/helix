@@ -414,6 +414,7 @@ impl MappableCommand {
         syntax_symbol_picker, "Open symbol picker from syntax information",
         lsp_or_syntax_symbol_picker, "Open symbol picker from LSP or syntax information",
         changed_file_picker, "Open changed file picker",
+        changed_file_picker_diff, "Open changed file picker with side-by-side diffs; jump to the first change in newly opened buffers",
         select_references_to_symbol_under_cursor, "Select symbol references",
         workspace_symbol_picker, "Open workspace symbol picker",
         syntax_workspace_symbol_picker, "Open workspace symbol picker from syntax information",
@@ -3487,6 +3488,14 @@ fn jumplist_picker(cx: &mut Context) {
 }
 
 fn changed_file_picker(cx: &mut Context) {
+    changed_file_picker_impl(cx, false);
+}
+
+fn changed_file_picker_diff(cx: &mut Context) {
+    changed_file_picker_impl(cx, true);
+}
+
+fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
     pub struct FileChangeData {
         cwd: Arc<Path>,
         style_untracked: Style,
@@ -3554,8 +3563,14 @@ fn changed_file_picker(cx: &mut Context) {
             style_deleted: deleted,
             style_renamed: renamed,
         },
-        |cx, meta: &FileChange, action| {
+        move |cx, meta: &FileChange, action| {
             let path_to_open = meta.path();
+            if open_diff {
+                if let Err(error) = cx.editor.open_git_diff_file(path_to_open, action) {
+                    cx.editor.set_error(error.to_string());
+                }
+                return;
+            }
             if let Err(e) = cx.editor.open(path_to_open, action) {
                 let err = if let Some(err) = e.source() {
                     format!("{}", err)
@@ -3648,32 +3663,38 @@ pub fn command_palette(cx: &mut Context) {
                 ui::PickerColumn::new("doc", |item: &MappableCommand, _| item.doc().into()),
             ];
 
-            let picker = Picker::new(columns, 0, commands, keymap, move |cx, command, _action| {
-                let mut ctx = Context {
-                    register,
-                    count,
-                    editor: cx.editor,
-                    callback: Vec::new(),
-                    on_next_key_callback: None,
-                    jobs: cx.jobs,
-                };
-                let focus = view!(ctx.editor).id;
+            let picker = Picker::new(columns, 0, commands, keymap, |_, _, _| {})
+                .with_deferred_callback(move |compositor, cx, command, _action| {
+                    let mut ctx = Context {
+                        register,
+                        count,
+                        editor: cx.editor,
+                        callback: Vec::new(),
+                        on_next_key_callback: None,
+                        jobs: cx.jobs,
+                    };
+                    let focus = view!(ctx.editor).id;
 
-                command.execute(&mut ctx);
+                    command.execute(&mut ctx);
 
-                if ctx.editor.tree.contains(focus) {
-                    let config = ctx.editor.config();
-                    let mode = ctx.editor.mode();
-                    let view = view_mut!(ctx.editor, focus);
-                    let doc = doc_mut!(ctx.editor, &view.doc);
+                    if ctx.editor.tree.contains(focus) {
+                        let config = ctx.editor.config();
+                        let mode = ctx.editor.mode();
+                        let view = view_mut!(ctx.editor, focus);
+                        let doc = doc_mut!(ctx.editor, &view.doc);
 
-                    view.ensure_cursor_in_view(doc, config.scrolloff);
+                        view.ensure_cursor_in_view(doc, config.scrolloff);
 
-                    if mode != Mode::Insert {
-                        doc.append_changes_to_history(view);
+                        if mode != Mode::Insert {
+                            doc.append_changes_to_history(view);
+                        }
                     }
-                }
-            });
+                    let callbacks = std::mem::take(&mut ctx.callback);
+                    drop(ctx);
+                    for callback in callbacks {
+                        callback(compositor, cx);
+                    }
+                });
             compositor.push(Box::new(overlaid(picker)));
         },
     ));

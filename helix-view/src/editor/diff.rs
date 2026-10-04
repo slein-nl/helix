@@ -4,6 +4,51 @@ use crate::document::from_reader;
 use anyhow::Context;
 
 impl Editor {
+    pub fn open_git_diff_file(&mut self, path: &Path, action: Action) -> Result<(), Error> {
+        let path = helix_stdx::path::canonicalize(path);
+        let existing = self.document_id_by_path(&path);
+        let existing_view = existing.and_then(|document_id| {
+            if self.tree.get(self.tree.focus).doc == document_id {
+                return Some(self.tree.focus);
+            }
+            self.tree
+                .views()
+                .find_map(|(view, _)| (view.doc == document_id).then_some(view.id))
+        });
+        if let Some(view_id) = existing_view.filter(|_| matches!(action, Action::Replace)) {
+            let document_id = self.tree.get(view_id).doc;
+            let selection = self.documents[&document_id].selection(view_id).clone();
+            self.focus(view_id);
+            self.documents
+                .get_mut(&document_id)
+                .unwrap()
+                .set_selection(view_id, selection);
+            self.ensure_cursor_in_view(view_id);
+        } else {
+            self.open(&path, action)?;
+        }
+        self.open_git_diff(None)?;
+
+        if existing.is_none() {
+            let session = self.diff_session_for(self.tree.focus).unwrap();
+            if let Some(hunk) = session.hunks().first() {
+                let view_id = session.view_b();
+                let document_id = session.doc_b();
+                let line = hunk.after.start as usize;
+                let scrolloff = self.config().scrolloff;
+                let document = self.documents.get_mut(&document_id).unwrap();
+                let line = line.min(document.text().len_lines() - 1);
+                let position = document.text().line_to_char(line);
+                document.set_selection(view_id, Selection::point(position));
+                self.tree
+                    .get(view_id)
+                    .ensure_cursor_in_view_center(document, scrolloff);
+                self.sync_diff_scroll(view_id);
+            }
+        }
+        Ok(())
+    }
+
     pub fn git_diff_path(&self) -> Result<PathBuf, Error> {
         let document = doc!(self);
         document

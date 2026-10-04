@@ -33,6 +33,7 @@ use std::{
     collections::HashMap,
     io::Read,
     path::Path,
+    rc::Rc,
     sync::{
         atomic::{self, AtomicUsize},
         Arc,
@@ -279,12 +280,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
         let columns: Arc<[_]> = columns.into_iter().collect();
         let matcher_columns = columns.iter().filter(|col| col.filter).count() as u32;
         assert!(matcher_columns > 0);
-        let matcher = Nucleo::new(
-            Config::DEFAULT,
-            Arc::new(helix_event::request_redraw),
-            None,
-            matcher_columns,
-        );
+        let matcher = Nucleo::new(Config::DEFAULT, redraw_callback(), None, matcher_columns);
         let streamer = Injector {
             dst: matcher.injector(),
             columns,
@@ -314,12 +310,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             .filter(|col: &&Column<T, D>| col.filter)
             .count() as u32;
         assert!(matcher_columns > 0);
-        let matcher = Nucleo::new(
-            Config::DEFAULT,
-            Arc::new(helix_event::request_redraw),
-            None,
-            matcher_columns,
-        );
+        let matcher = Nucleo::new(Config::DEFAULT, redraw_callback(), None, matcher_columns);
         let injector = matcher.injector();
         for item in options {
             inject_nucleo_item(&injector, &columns, item, &editor_data);
@@ -385,7 +376,10 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             query,
             truncate_start: true,
             show_preview: true,
-            callback_fn: Box::new(callback_fn),
+            callback_fn: Box::new(move |ctx, option, action| {
+                callback_fn(ctx, option, action);
+                None
+            }),
             default_action: Action::Replace,
             completion_height: 0,
             widths,
@@ -452,6 +446,24 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
 
     pub fn with_default_action(mut self, action: Action) -> Self {
         self.default_action = action;
+        self
+    }
+
+    pub fn with_deferred_callback(
+        mut self,
+        callback_fn: impl Fn(&mut Compositor, &mut Context, &T, Action) + 'static,
+    ) -> Self
+    where
+        T: Clone,
+    {
+        let callback_fn = Rc::new(callback_fn);
+        self.callback_fn = Box::new(move |_ctx, option, action| {
+            let callback_fn = callback_fn.clone();
+            let option = option.clone();
+            Some(Box::new(move |compositor, ctx| {
+                callback_fn(compositor, ctx, &option, action);
+            }))
+        });
         self
     }
 
@@ -1063,7 +1075,7 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
             _ => return EventResult::Ignored(None),
         };
 
-        let close_fn = |picker: &mut Self| {
+        let close_fn = |picker: &mut Self, after_close: Option<compositor::Callback>| {
             // if the picker is very large don't store it as last_picker to avoid
             // excessive memory consumption
             let callback: compositor::Callback =
@@ -1083,7 +1095,12 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                         compositor.last_picker = compositor.pop();
                     })
                 };
-            EventResult::Consumed(Some(callback))
+            EventResult::Consumed(Some(Box::new(move |compositor, ctx| {
+                callback(compositor, ctx);
+                if let Some(after_close) = after_close {
+                    after_close(compositor, ctx);
+                }
+            })))
         };
 
         match key_event {
@@ -1105,11 +1122,12 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
             key!(End) => {
                 self.to_end();
             }
-            key!(Esc) | ctrl!('c') => return close_fn(self),
+            key!(Esc) | ctrl!('c') => return close_fn(self, None),
             alt!(Enter) => {
-                if let Some(option) = self.selection() {
-                    (self.callback_fn)(ctx, option, self.default_action);
-                }
+                let callback = self
+                    .selection()
+                    .and_then(|option| (self.callback_fn)(ctx, option, self.default_action));
+                return EventResult::Consumed(callback);
             }
             key!(Enter) => {
                 // If the prompt has a history completion and is empty, use enter to accept
@@ -1131,9 +1149,9 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                     // Inserting from the history register is a paste.
                     self.handle_prompt_change(true);
                 } else {
-                    if let Some(option) = self.selection() {
-                        (self.callback_fn)(ctx, option, self.default_action);
-                    }
+                    let callback = self
+                        .selection()
+                        .and_then(|option| (self.callback_fn)(ctx, option, self.default_action));
                     if let Some(history_register) = self.prompt.history_register() {
                         if let Err(err) = ctx
                             .editor
@@ -1143,20 +1161,20 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                             ctx.editor.set_error(err.to_string());
                         }
                     }
-                    return close_fn(self);
+                    return close_fn(self, callback);
                 }
             }
             ctrl!('s') => {
-                if let Some(option) = self.selection() {
-                    (self.callback_fn)(ctx, option, Action::HorizontalSplit);
-                }
-                return close_fn(self);
+                let callback = self
+                    .selection()
+                    .and_then(|option| (self.callback_fn)(ctx, option, Action::HorizontalSplit));
+                return close_fn(self, callback);
             }
             ctrl!('v') => {
-                if let Some(option) = self.selection() {
-                    (self.callback_fn)(ctx, option, Action::VerticalSplit);
-                }
-                return close_fn(self);
+                let callback = self
+                    .selection()
+                    .and_then(|option| (self.callback_fn)(ctx, option, Action::VerticalSplit));
+                return close_fn(self, callback);
             }
             ctrl!('t') => {
                 self.toggle_preview();
@@ -1204,4 +1222,19 @@ impl<T: 'static + Send + Sync, D> Drop for Picker<T, D> {
     }
 }
 
-type PickerCallback<T> = Box<dyn Fn(&mut Context, &T, Action)>;
+type PickerCallback<T> = Box<dyn Fn(&mut Context, &T, Action) -> Option<compositor::Callback>>;
+
+fn redraw_callback() -> Arc<dyn Fn() + Send + Sync> {
+    #[cfg(feature = "integration")]
+    {
+        let runtime = tokio::runtime::Handle::current();
+        Arc::new(move || {
+            let _guard = runtime.enter();
+            helix_event::request_redraw();
+        })
+    }
+    #[cfg(not(feature = "integration"))]
+    {
+        Arc::new(helix_event::request_redraw)
+    }
+}

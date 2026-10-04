@@ -515,6 +515,32 @@ mod tests {
     }
 
     #[test]
+    fn changed_file_picker_default_bindings() {
+        let keymaps = Keymaps::default().map();
+        for mode in [Mode::Normal, Mode::Select] {
+            let root = keymaps.get(&mode).unwrap();
+            assert_eq!(
+                root.search(&[key!(' '), key!('g')]),
+                Some(&KeyTrie::MappableCommand(
+                    MappableCommand::changed_file_picker_diff
+                ))
+            );
+            assert_eq!(
+                root.search(&[key!(' '), key!('G')]),
+                Some(&KeyTrie::MappableCommand(
+                    MappableCommand::changed_file_picker
+                ))
+            );
+            let debug = root.search(&[key!(' '), key!('B')]).unwrap();
+            assert!(debug.node().unwrap().is_sticky);
+            assert_eq!(
+                root.search(&[key!(' '), key!('B'), key!('l')]),
+                Some(&KeyTrie::MappableCommand(MappableCommand::dap_launch))
+            );
+        }
+    }
+
+    #[test]
     fn reverse_map() {
         let normal_mode = keymap!({ "Normal mode"
             "i" => insert_mode,
