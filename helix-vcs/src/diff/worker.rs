@@ -80,20 +80,24 @@ impl DiffWorker {
     }
 
     fn perform_diff(&mut self, input: &InternedInput<RopeSlice>) {
-        self.diff_alloc.compute_with(
-            ALGORITHM,
-            &input.before,
-            &input.after,
-            input.interner.num_tokens(),
-        );
-        self.diff_alloc.postprocess_with(
-            &input.before,
-            &input.after,
-            IndentHeuristic::new(|token| {
-                IndentLevel::for_ascii_line(input.interner[token].bytes(), 4)
-            }),
-        );
+        compute_diff(&mut self.diff_alloc, input);
     }
+}
+
+/// Computes a line diff into `diff`. Shared by the worker and [`crate::count_hunks`] so both
+/// produce identical hunks.
+pub(super) fn compute_diff(diff: &mut imara_diff::Diff, input: &InternedInput<RopeSlice>) {
+    diff.compute_with(
+        ALGORITHM,
+        &input.before,
+        &input.after,
+        input.interner.num_tokens(),
+    );
+    diff.postprocess_with(
+        &input.before,
+        &input.after,
+        IndentHeuristic::new(|token| IndentLevel::for_ascii_line(input.interner[token].bytes(), 4)),
+    );
 }
 
 struct EventAccumulator {

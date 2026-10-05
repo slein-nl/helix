@@ -3496,6 +3496,39 @@ fn changed_file_picker_diff(cx: &mut Context) {
 }
 
 fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
+    pub struct ChangedFile {
+        change: FileChange,
+        /// Number of hunks (runs of contiguous changed lines). `None` when it isn't meaningful
+        /// or couldn't be computed: conflicts, binary or oversized files, unreadable bases.
+        hunks: Option<usize>,
+    }
+
+    /// Counts the hunks for a changed file. Runs on the background status thread, so the
+    /// picker's UI thread never diffs.
+    fn count_file_hunks(
+        registry: &helix_vcs::DiffProviderRegistry,
+        change: &FileChange,
+    ) -> Option<usize> {
+        let (base_path, path) = match change {
+            // A whole-file addition or deletion is a single run of changed lines.
+            FileChange::Added { .. }
+            | FileChange::Untracked { .. }
+            | FileChange::Deleted { .. } => return Some(1),
+            FileChange::Conflict { .. } => return None,
+            FileChange::Modified { path } => (path, path),
+            FileChange::Renamed { from_path, to_path } => (from_path, to_path),
+        };
+        let to_rope = |bytes: Vec<u8>| -> Option<Rope> {
+            if bytes.contains(&0) {
+                return None;
+            }
+            Some(Rope::from(String::from_utf8_lossy(&bytes).as_ref()))
+        };
+        let base = to_rope(registry.diff_base(base_path).ok()?)?;
+        let doc = to_rope(std::fs::read(path).ok()?)?;
+        helix_vcs::count_hunks(base, doc)
+    }
+
     pub struct FileChangeData {
         cwd: Arc<Path>,
         style_untracked: Style,
@@ -3519,8 +3552,8 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
     let renamed = cx.editor.theme.get("diff.delta.moved");
 
     let columns = [
-        PickerColumn::new("change", |change: &FileChange, data: &FileChangeData| {
-            match change {
+        PickerColumn::new("change", |item: &ChangedFile, data: &FileChangeData| {
+            match &item.change {
                 FileChange::Added { .. } => Span::styled("+ added", data.style_untracked),
                 FileChange::Untracked { .. } => Span::styled("+ untracked", data.style_untracked),
                 FileChange::Modified { .. } => Span::styled("~ modified", data.style_modified),
@@ -3530,14 +3563,17 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
             }
             .into()
         }),
-        PickerColumn::new("path", |change: &FileChange, data: &FileChangeData| {
+        PickerColumn::new("hunks", |item: &ChangedFile, _: &FileChangeData| {
+            item.hunks.map(|n| n.to_string()).unwrap_or_default().into()
+        }),
+        PickerColumn::new("path", |item: &ChangedFile, data: &FileChangeData| {
             let display_path = |path: &PathBuf| {
                 path.strip_prefix(&data.cwd)
                     .unwrap_or(path)
                     .display()
                     .to_string()
             };
-            match change {
+            match &item.change {
                 FileChange::Added { path } => display_path(path),
                 FileChange::Untracked { path } => display_path(path),
                 FileChange::Modified { path } => display_path(path),
@@ -3553,7 +3589,7 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
 
     let picker = Picker::new(
         columns,
-        1, // path
+        2, // path
         [],
         FileChangeData {
             cwd: cwd.clone(),
@@ -3563,8 +3599,8 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
             style_deleted: deleted,
             style_renamed: renamed,
         },
-        move |cx, meta: &FileChange, action| {
-            let path_to_open = meta.path();
+        move |cx, meta: &ChangedFile, action| {
+            let path_to_open = meta.change.path();
             if open_diff {
                 if let Err(error) = cx.editor.open_git_diff_file(path_to_open, action) {
                     cx.editor.set_error(error.to_string());
@@ -3581,7 +3617,7 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
             }
         },
     )
-    .with_preview(|_editor, meta| Some((meta.path().into(), None)));
+    .with_preview(|_editor, meta| Some((meta.change.path().into(), None)));
     let injector = picker.injector();
 
     let trust_full = cx
@@ -3598,10 +3634,14 @@ fn changed_file_picker_impl(cx: &mut Context, open_diff: bool) {
     // This ensures we have one to work with for cwd (and as a bonus it means any file opened
     // from this picker will have its diff provider already in cache).
     cx.editor.diff_providers.add(&cwd, trust_full);
+    let registry = cx.editor.diff_providers.clone();
     cx.editor.diff_providers.clone().for_each_changed_file(
         cwd.clone(),
         move |change| match change {
-            Ok(change) => injector.push(change).is_ok(),
+            Ok(change) => {
+                let hunks = count_file_hunks(&registry, &change);
+                injector.push(ChangedFile { change, hunks }).is_ok()
+            }
             Err(err) => {
                 status::report_blocking(err);
                 true

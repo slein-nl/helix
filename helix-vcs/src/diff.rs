@@ -123,6 +123,46 @@ const MAX_DIFF_LINES: usize = 64 * u16::MAX as usize;
 // cap average line length to 128 for files with MAX_DIFF_LINES
 const MAX_DIFF_BYTES: usize = MAX_DIFF_LINES * 128;
 
+/// Counts the hunks (runs of contiguous changed lines) between `diff_base` and `doc`. The diff is
+/// computed exactly like the gutter diff, so the count matches the number of `]g` stops in the
+/// file. Returns `None` when the texts are too large to diff.
+pub fn count_hunks(diff_base: Rope, doc: Rope) -> Option<usize> {
+    let interner = line_cache::InternedRopeLines::new(diff_base, doc);
+    let input = interner.interned_lines()?;
+    let mut diff = imara_diff::Diff::default();
+    worker::compute_diff(&mut diff, input);
+    Some(diff.hunks().count())
+}
+
+#[cfg(test)]
+mod count_hunks_test {
+    use super::count_hunks;
+    use helix_core::Rope;
+
+    fn count(base: &str, doc: &str) -> Option<usize> {
+        count_hunks(Rope::from(base), Rope::from(doc))
+    }
+
+    #[test]
+    fn identical_texts_have_no_hunks() {
+        assert_eq!(count("a\nb\nc\n", "a\nb\nc\n"), Some(0));
+    }
+
+    #[test]
+    fn contiguous_changed_lines_are_one_hunk() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n";
+        let doc = "1\nX\nX\nX\nX\nX\n7\n";
+        assert_eq!(count(base, doc), Some(1));
+    }
+
+    #[test]
+    fn separated_changes_are_separate_hunks() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n";
+        let doc = "1\nX\n3\n4\n5\nY\n7\nZ\n";
+        assert_eq!(count(base, doc), Some(3));
+    }
+}
+
 /// A list of changes in a file sorted in ascending
 /// non-overlapping order
 #[derive(Debug)]
