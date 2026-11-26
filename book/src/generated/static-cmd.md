@@ -109,8 +109,8 @@
 | `symbol_picker` | Open symbol picker |  |
 | `syntax_symbol_picker` | Open symbol picker from syntax information |  |
 | `lsp_or_syntax_symbol_picker` | Open symbol picker from LSP or syntax information | normal: `` <space>s ``, select: `` <space>s `` |
-| `changed_file_picker` | Open changed file picker | normal: `` <space>G ``, select: `` <space>G `` |
-| `changed_file_picker_diff` | Open changed file picker with side-by-side diffs; jump to the first change in newly opened buffers | normal: `` <space>g ``, select: `` <space>g `` |
+| `changed_file_picker` | Open changed file picker | normal: `` <space>g ``, select: `` <space>g `` |
+| `changed_file_picker_diff` | Open changed file picker with side-by-side diffs; jump to the first change in newly opened buffers | normal: `` <space>G ``, select: `` <space>G `` |
 | `select_references_to_symbol_under_cursor` | Select symbol references | normal: `` <space>h ``, select: `` <space>h `` |
 | `workspace_symbol_picker` | Open workspace symbol picker |  |
 | `syntax_workspace_symbol_picker` | Open workspace symbol picker from syntax information |  |

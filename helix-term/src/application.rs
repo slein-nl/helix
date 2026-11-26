@@ -711,6 +711,133 @@ impl Application {
         ));
     }
 
+    /// React to changes made on disk outside of Helix: let language servers know
+    /// (so they pick up new/removed files, e.g. new classes or namespaces) and
+    /// reload any affected buffers that don't have unsaved changes.
+    fn handle_file_changes(&mut self, changes: helix_view::file_watcher::FileChanges) {
+        use helix_view::file_watcher::FileChangeKind;
+
+        let lsp_events = changes
+            .iter()
+            .map(|(path, kind)| {
+                let typ = match kind {
+                    FileChangeKind::Created => lsp::FileChangeType::CREATED,
+                    FileChangeKind::Changed => lsp::FileChangeType::CHANGED,
+                    FileChangeKind::Deleted => lsp::FileChangeType::DELETED,
+                };
+                (path.clone(), typ)
+            })
+            .collect();
+        self.editor
+            .language_servers
+            .file_event_handler
+            .files_changed(lsp_events);
+
+        if !self.editor.config().file_watcher.auto_reload {
+            return;
+        }
+
+        let same_path = |a: &std::path::Path, b: &std::path::Path| {
+            if cfg!(windows) {
+                a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+            } else {
+                a == b
+            }
+        };
+
+        let mut reloaded = Vec::new();
+        let mut skipped_modified = Vec::new();
+        for (path, kind) in &changes {
+            if *kind == FileChangeKind::Deleted {
+                continue;
+            }
+            let path = helix_stdx::path::canonicalize(path);
+            let Some(doc_id) = self
+                .editor
+                .documents()
+                .find(|doc| doc.path().is_some_and(|p| same_path(p, &path)))
+                .map(|doc| doc.id())
+            else {
+                continue;
+            };
+            let doc = doc!(self.editor, &doc_id);
+
+            // Skip events caused by our own writes (or otherwise not newer than
+            // what we've already got).
+            let Ok(mtime) = path.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            if mtime <= doc.last_saved_time() {
+                continue;
+            }
+            if doc.is_modified() {
+                skipped_modified.push(path);
+                continue;
+            }
+
+            match self.reload_document(doc_id) {
+                Ok(()) => reloaded.push(path),
+                Err(err) => {
+                    log::warn!("failed to reload {}: {err}", path.display());
+                }
+            }
+        }
+
+        if let [path] = skipped_modified.as_slice() {
+            self.editor.set_warning(format!(
+                "'{}' changed on disk but has unsaved changes; use :reload to discard them",
+                get_relative_path(path).to_string_lossy()
+            ));
+        } else if !skipped_modified.is_empty() {
+            self.editor.set_warning(format!(
+                "{} files changed on disk but have unsaved changes",
+                skipped_modified.len()
+            ));
+        } else if let [path] = reloaded.as_slice() {
+            self.editor.set_status(format!(
+                "'{}' reloaded from disk",
+                get_relative_path(path).to_string_lossy()
+            ));
+        } else if !reloaded.is_empty() {
+            self.editor
+                .set_status(format!("{} files reloaded from disk", reloaded.len()));
+        }
+    }
+
+    /// Reload a document from disk, keeping every view onto it in sync.
+    fn reload_document(&mut self, doc_id: helix_view::DocumentId) -> anyhow::Result<()> {
+        let scrolloff = self.editor.config().scrolloff;
+        let focused_view = self.editor.tree.focus;
+
+        let doc = doc_mut!(self.editor, &doc_id);
+        let mut view_ids: Vec<_> = doc.selections().keys().copied().collect();
+        if view_ids.is_empty() {
+            doc.ensure_view_init(focused_view);
+            view_ids.push(focused_view);
+        }
+        let trust_full = self
+            .editor
+            .workspace_trust
+            .query(
+                doc.workspace_root(),
+                helix_loader::workspace_trust::TrustQuery::Git,
+            )
+            .is_trusted();
+
+        let view = view_mut!(self.editor, view_ids[0]);
+        view.sync_changes(doc);
+        doc.reload(view, &mut self.editor.diff_providers, trust_full)?;
+
+        for view_id in view_ids {
+            let view = view_mut!(self.editor, view_id);
+            if view.doc == doc_id {
+                view.sync_changes(doc);
+                view.ensure_cursor_in_view(doc, scrolloff);
+            }
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub async fn handle_editor_event(&mut self, event: EditorEvent) -> bool {
         log::debug!("received editor event: {:?}", event);
@@ -734,6 +861,10 @@ impl Application {
                 if needs_render {
                     self.render().await;
                 }
+            }
+            EditorEvent::FilesChanged(changes) => {
+                self.handle_file_changes(changes);
+                helix_event::request_redraw();
             }
             EditorEvent::Redraw => {
                 self.render().await;

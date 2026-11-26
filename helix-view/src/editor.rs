@@ -403,6 +403,9 @@ pub struct Config {
     /// This prevents data loss if the editor is interrupted while writing the file, but may
     /// confuse some file watching/hot reloading programs. Defaults to `true`.
     pub atomic_save: bool,
+    /// Watch the workspace for external file changes: reload unmodified buffers
+    /// and notify language servers (`workspace/didChangeWatchedFiles`).
+    pub file_watcher: crate::file_watcher::FileWatcherConfig,
     /// Whether to automatically remove all trailing line-endings after the final one on write.
     /// Defaults to `false`.
     pub trim_final_newlines: bool,
@@ -1229,6 +1232,7 @@ impl Default for Config {
             default_line_ending: LineEndingConfig::default(),
             insert_final_newline: true,
             atomic_save: true,
+            file_watcher: crate::file_watcher::FileWatcherConfig::default(),
             trim_final_newlines: false,
             trim_trailing_whitespace: false,
             smart_tab: Some(SmartTabConfig::default()),
@@ -1349,6 +1353,7 @@ pub struct Editor {
     pub mouse_down_range: Option<Range>,
     pub cursor_cache: CursorCache,
     pub workspace_trust: WorkspaceTrust,
+    pub file_watcher: Option<crate::file_watcher::FileWatcher>,
 }
 
 pub type Motion = Box<dyn Fn(&mut Editor)>;
@@ -1359,6 +1364,7 @@ pub enum EditorEvent {
     ConfigEvent(ConfigEvent),
     LanguageServerMessage((LanguageServerId, Call)),
     DebuggerEvent((DebugAdapterId, dap::Payload)),
+    FilesChanged(crate::file_watcher::FileChanges),
     IdleTimer,
     Redraw,
 }
@@ -1431,7 +1437,7 @@ impl Editor {
         // HAXX: offset the render area height by 1 to account for prompt/commandline
         area.height -= 1;
 
-        Self {
+        let mut editor = Self {
             mode: Mode::Normal,
             tree: Tree::new(area),
             next_document_id: DocumentId::default(),
@@ -1476,7 +1482,10 @@ impl Editor {
             cursor_cache: CursorCache::default(),
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),
             workspace_trust,
-        }
+            file_watcher: None,
+        };
+        editor.update_file_watcher();
+        editor
     }
 
     pub fn popup_border(&self) -> bool {
@@ -1516,6 +1525,7 @@ impl Editor {
     pub fn refresh_config(&mut self, old_config: &Config) {
         let config = self.config();
         self.auto_pairs = (&config.auto_pairs).into();
+        self.update_file_watcher();
         self.reset_idle_timer();
         self._refresh();
         helix_event::dispatch(crate::events::ConfigDidChange {
@@ -1523,6 +1533,38 @@ impl Editor {
             old: old_config,
             new: &config,
         })
+    }
+
+    /// Start, stop or re-root the workspace file watcher to match the current
+    /// config and working directory.
+    pub fn update_file_watcher(&mut self) {
+        let enabled = self.config().file_watcher.enable;
+        if !enabled || tokio::runtime::Handle::try_current().is_err() {
+            self.file_watcher = None;
+            return;
+        }
+        let (root, is_cwd) = helix_loader::find_workspace();
+        if self
+            .file_watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.root() == root)
+        {
+            return;
+        }
+        // Don't recursively watch the whole home directory (or a drive root) when
+        // Helix was started outside of any project.
+        let is_home = helix_stdx::path::home_dir().is_ok_and(|home| home == root);
+        if is_cwd && (root.parent().is_none() || is_home) {
+            self.file_watcher = None;
+            return;
+        }
+        self.file_watcher = match crate::file_watcher::FileWatcher::new(root) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                log::warn!("failed to start file watcher: {err}");
+                None
+            }
+        };
     }
 
     pub fn clear_idle_timer(&mut self) {
@@ -2694,6 +2736,14 @@ impl Editor {
                 Some(event) = self.debug_adapters.incoming.next() => {
                     return EditorEvent::DebuggerEvent(event)
                 }
+                Some(changes) = async {
+                    match self.file_watcher.as_mut() {
+                        Some(watcher) => watcher.changes.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    return EditorEvent::FilesChanged(changes)
+                }
 
                 _ = helix_event::redraw_requested() => {
                     if  !self.needs_redraw{
@@ -2798,6 +2848,7 @@ impl Editor {
     pub fn set_cwd(&mut self, path: &Path) -> std::io::Result<()> {
         self.last_cwd = helix_stdx::env::set_current_working_dir(path)?;
         self.clear_doc_relative_paths();
+        self.update_file_watcher();
         Ok(())
     }
 

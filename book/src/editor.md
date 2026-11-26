@@ -10,6 +10,7 @@
 - [`[editor.buffer-picker]` Section](#editorbuffer-picker-section)
 - [`[editor.auto-pairs]` Section](#editorauto-pairs-section)
 - [`[editor.auto-save]` Section](#editorauto-save-section)
+- [`[editor.file-watcher]` Section](#editorfile-watcher-section)
 - [`[editor.search]` Section](#editorsearch-section)
 - [`[editor.whitespace]` Section](#editorwhitespace-section)
 - [`[editor.indent-guides]` Section](#editorindent-guides-section)
@@ -319,6 +320,16 @@ Control auto save behavior.
 | `focus-lost` | Enable automatic saving on the focus moving away from Helix. Requires [focus event support](https://github.com/helix-editor/helix/wiki/Terminal-Support) from your terminal | `false` |
 | `after-delay.enable` | Enable automatic saving after `auto-save.after-delay.timeout` milliseconds have passed since last edit. | `false` |
 | `after-delay.timeout` | Time in milliseconds since last edit before auto save timer triggers. | `3000` |
+
+### `[editor.file-watcher]` Section
+
+Watch the workspace for changes made outside of Helix (another editor, `git checkout`,
+code generators, AI agents, ...).
+
+| Key | Description | Default |
+|--|--|---------|
+| `enable` | Recursively watch the workspace root and forward file creations, changes and deletions to language servers that registered for `workspace/didChangeWatchedFiles`. | `true` |
+| `auto-reload` | Reload buffers from disk when their file changes externally. Buffers with unsaved changes are never reloaded; a warning is shown instead. | `true` |
 
 ### `[editor.search]` Section
 

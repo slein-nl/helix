@@ -1256,6 +1256,11 @@ impl Document {
         }
     }
 
+    /// The on-disk mtime of the file the last time this document was loaded or saved.
+    pub fn last_saved_time(&self) -> SystemTime {
+        self.last_saved_time
+    }
+
     pub fn pickup_last_saved_time(&mut self) {
         self.last_saved_time = match self.path() {
             Some(path) => match path.metadata() {

@@ -43,9 +43,9 @@ the comparison. To open the comparison with `Space D`, add:
 D = ":diff"
 ```
 
-`Space g` runs `changed_file_picker_diff`, opening the comparison automatically.
-`Space G` runs the original `changed_file_picker`, opening files without starting
-a comparison or jumping to the first change. Both commands are also available
+`Space g` runs the original `changed_file_picker`, opening files without starting
+a comparison or jumping to the first change. `Space G` runs
+`changed_file_picker_diff`, opening the comparison automatically. Both commands are also available
 from the command palette (`Space ?`). The experimental Debug menu has moved to
 `Space B`.
 

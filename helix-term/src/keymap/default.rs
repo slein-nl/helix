@@ -233,8 +233,8 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "S" => lsp_or_syntax_workspace_symbol_picker,
             "d" => diagnostics_picker,
             "D" => workspace_diagnostics_picker,
-            "g" => changed_file_picker_diff,
-            "G" => changed_file_picker,
+            "g" => changed_file_picker,
+            "G" => changed_file_picker_diff,
             "a" => code_action,
             "'" => last_picker,
             "B" => { "Debug (experimental)" sticky=true

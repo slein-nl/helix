@@ -522,13 +522,13 @@ mod tests {
             assert_eq!(
                 root.search(&[key!(' '), key!('g')]),
                 Some(&KeyTrie::MappableCommand(
-                    MappableCommand::changed_file_picker_diff
+                    MappableCommand::changed_file_picker
                 ))
             );
             assert_eq!(
                 root.search(&[key!(' '), key!('G')]),
                 Some(&KeyTrie::MappableCommand(
-                    MappableCommand::changed_file_picker
+                    MappableCommand::changed_file_picker_diff
                 ))
             );
             let debug = root.search(&[key!(' '), key!('B')]).unwrap();
