@@ -1981,6 +1981,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-pane-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "helix-parsec"
 version = "25.7.1"
 
@@ -2022,6 +2026,7 @@ dependencies = [
  "helix-event",
  "helix-loader",
  "helix-lsp",
+ "helix-pane-protocol",
  "helix-stdx",
  "helix-tui",
  "helix-vcs",

@@ -1,0 +1,10 @@
+[package]
+name = "helix-pane-protocol"
+description = "The frames and input a Helix pane exchanges with the window that draws it."
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+# No dependencies: both Helix and the separately built hx-workspace use it.
+[dependencies]

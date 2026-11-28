@@ -42,6 +42,10 @@ name = "hx"
 path = "src/main.rs"
 
 [[bin]]
+name = "hx-pane"
+path = "src/pane/main.rs"
+
+[[bin]]
 name = "hx-gui"
 path = "src/gui/main.rs"
 required-features = ["gui"]
@@ -55,6 +59,7 @@ helix-lsp = { path = "../helix-lsp" }
 helix-dap = { path = "../helix-dap" }
 helix-vcs = { path = "../helix-vcs" }
 helix-loader = { path = "../helix-loader" }
+helix-pane-protocol = { path = "../helix-pane-protocol" }
 
 anyhow = "1"
 cosmic-text = { version = "0.14", optional = true }

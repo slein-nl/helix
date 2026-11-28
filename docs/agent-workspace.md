@@ -6,43 +6,141 @@ agents continue to produce output. Windows is the primary performance target.
 
 ## Implementation order
 
+Reach workflow parity with Helix and lazygit running as TUIs in terminal
+panes first. That removes the Windows terminal bottleneck early and matches
+how the WezTerm flow already works. Embed Helix natively afterwards.
+
 1. **Prove the terminal on Windows.** Put one real terminal in an opt-in GPUI
    executable. Launch PowerShell and Claude Code through ConPTY, process
    terminal output with libghostty-vt, and paint visible rows. Exercise
    typing, clipboard paste, Ctrl+C, resizing, scrollback and full-screen
    redraws. Compare against WezTerm on the same Windows machine. Check UI
-   latency during bursts as well as time to drain the output.
-2. **Embed Helix beside the terminal.** Reuse the existing editor worker,
+   latency during bursts as well as time to drain the output. Test with both
+   the inbox ConPTY and a sideloaded `conpty.dll` and `OpenConsole.exe` (as
+   WezTerm ships), so the comparison measures the renderer and not the
+   console host. *Status:* builds and passes the ConPTY test on Windows.
+   Navigating a picker in `hx` shows no lag on an idle machine. The case that
+   lagged in WezTerm, a streaming agent while navigating Helix, needs several
+   panes in one window (step 2).
+2. **Panes, parking and a control interface.** Several terminals in one
+   window: splits, zoom, focus by direction, and parked panes that keep
+   running and keep their state while hidden (`gpui-cn` parks idle terminals
+   already). Expose the host through `hx-workspace cli` over a named pipe,
+   with verbs covering what `ucn-task` uses from `wezterm cli`: spawn, show,
+   park, focus, send-text, list, set-title and attention. Give panes ids that
+   survive a restart, so state no longer has to be keyed by GUI pid. Repeat
+   the step 1 comparison with an agent streaming in one pane while navigating
+   Helix in another.
+
+   Replace static tabs with a **session bar** across the top: one card per
+   tab, most recently prompted first, showing the repo, a short summary and
+   the status (working, waiting for input, idle, exited), with attention
+   marked until visited. Scripts set these fields through the CLI, so the
+   bar works for any agent and falls back to the terminal title for a plain
+   shell.
+
+   *Status:* splits, zoom, directional focus, parking, the session bar and
+   `hxw` work; each terminal renders as its own cached view so output in one
+   pane does not repaint the others. Still open: ids that survive a restart,
+   resizing splits with the mouse or keyboard, and the two-pane latency
+   comparison.
+3. **Port the work profile.** One tab per agent session. The agent runs in
+   the shared root, and each repo it edits gets a Helix + lazygit pair whose
+   cwd is that repo, so `<space>f` and `<space>g` stay scoped to it. Pairs
+   are discovered from edits through the Claude hook, cycled and fuzzy-picked
+   per tab, and parked when not shown. Each tab has a terminal that follows
+   the shown repo while idle (foreground process from `gpui-cn`'s Windows
+   process tree). Attention comes from bell, OSC notifications and hooks.
+   Claude hooks feed the session bar: `UserPromptSubmit` marks the session
+   prompted and working and starts the Haiku summary (as `set-tab-summary.ps1`
+   does now), `Notification` marks it waiting, `Stop` marks it idle, and
+   edits set the repo.
+   Pickers are external commands that print JSON items (as `ucn-task sessions
+   -Json` does), re-run on every open, with an action per item. Store resume
+   IDs and worktree paths. Model hiding a pane, ending a process and removing
+   a worktree as distinct operations.
+
+   *Status:* the host has stacks, owned panes, pane metadata, a config file
+   with `run` and `pick` bindings, and gpui-cn's command palette as the
+   picker. `ucn-task.ps1` drives hx-workspace through `hxw` beside its WezTerm
+   path, and the Claude hooks set the session bar's repo, summary and status.
+   Every binding in the table below is ported. A resumed session rebuilds its
+   pairs from the transcript rather than adopting the closed tab's parked
+   panes, since those now close with their agent.
+4. **Embed Helix natively.** Reuse the existing editor worker,
    `FrameFrontend` and input events. Port the frame painter to GPUI, including
    font settings, cursor and scroll animation, search, IME, and clipboard.
-   Route keys to the focused pane. Keep the existing frontends usable during
-   development.
-3. **Switch between sessions and review changes.** Launch two agents in
-   different worktrees of one repo. Give each a native title, attention
-   indicator and keyboard shortcut for returning to it. Record its starting
-   revision. Teach the changed-files picker to accept a worktree and revision
-   explicitly so review includes committed and uncommitted changes and
-   switching agents preserves the editor's cwd, buffers and selections.
-4. **Port the work profile and restore sessions.** Add configurable launch,
-   resume and named commands with explicit arguments, environments and
-   working directories. Give scripts a small event interface for titles,
-   attention, edited paths and provider session IDs. Store resume IDs,
-   review bases and worktree paths. Model hiding a pane, ending a process and
-   removing a worktree as distinct operations.
+   The workflow needs one editor per repo, each with its own cwd, language
+   servers, buffers and selections, with the shown one following the active
+   pair. Helix keeps global state (cwd, config and theme loaders, job and
+   event registries), so keep one Helix process per repo, as now. Each runs
+   `FrameFrontend` and streams frames (cells plus the layout used for scroll
+   animation) over a socket; the workspace paints them in GPUI and sends input
+   back. That is the terminal panes' model with a richer protocol: the
+   workspace draws, the process owns its state, and a crashing editor cannot
+   take the window down.
+   Optionally record a review base per repo so `<space>g` can include changes
+   the agent has already committed.
+
+   *Status (first slice):* `hx-pane` (in `helix-term`) runs the editor loop
+   with `FrameFrontend`, writing frames to stdout and reading input from
+   stdin in `helix-pane-protocol`'s binary format: whole frames with a
+   per-frame style table, latest frame wins when the window reads slowly.
+   Frames carry the editor's `FrameLayout` (views, their scroll anchors and
+   row anchors, and the primary cursor with its theme style), since Helix
+   leaves that cursor out of the cells in frame mode. In the window,
+   `HelixPane` is its own GPUI view: it paints the cells (one shaped line
+   per style run, glyphs forced to the cell width), and ports `hx-gui`'s
+   animation: a view that scrolled slides by pixels with the rows that left
+   it drawn from the previous frame, and the cursor glides between cells.
+   Workspace panes are a terminal or a Helix pane behind one `PaneView`, so
+   stacks, parking, owners and focus apply to both. `hxw spawn --helix --
+   <files>` starts one; `ucn-task` uses it for pairs when `hx-pane` sits
+   beside `hx-workspace` (`UCN_HX_NATIVE=0` opts out). Still to port from
+   `hx-gui`: Helix's own font settings and IME composition. Images from the
+   fork's graphics support can travel as image placements.
+5. **Native overview.** Replace the Textual overview (`ucn-task overview`),
+   which is slow to start and to search, with a native view: repos,
+   worktrees, uncommitted changes and the sessions that edited each, with
+   the same keys. The data gathering (transcript scanning, TaskApp phases)
+   moves behind a cached index the window can query instead of a Python
+   process per open.
 
 ## Workflow scope
 
-A session can launch in a shared directory and discover one or more repos
-through edits. Keep the host's session identity, the provider's resume ID and
-the worktree under review distinct. The work profile can delegate worktree
-placement, junctions, test-slot ownership and builds to existing scripts.
-A plain shell should work without a profile or hooks.
+A session launches in a shared directory (so the agent sees shared
+instructions such as `CLAUDE.md`) and discovers one or more repos through
+edits. Editors always open in the repo they review. Keep the host's session
+identity, the provider's resume ID and the repos under review distinct. The
+work profile can delegate worktree placement, junctions, test-slot ownership
+and builds to existing scripts. A plain shell should work without a profile
+or hooks.
 
-Start with commands and session events. Revisit a plugin language or an ACP
-client when a workflow calls for native conversation or tool-call views.
-Inventory the actual WezTerm Lua and pane-management bindings before claiming
-workflow parity. The initial environment export covered the Windows Terminal
-settings and Claude hooks.
+Start with the CLI, commands, JSON pickers and session events. Revisit a
+plugin language or an ACP client when a workflow calls for native
+conversation or tool-call views.
+
+The WezTerm flow to reach parity with (`env/home/wezterm/wezterm.lua` and
+`env/ucn-task/ucn-task.ps1` in the work environment), with its bindings:
+
+| Binding | Action |
+| --- | --- |
+| Ctrl+Alt+N | New agent tab: `claude` in the shared root |
+| Ctrl+Alt+S | Pick a Claude session: jump to it if running, else resume in a new tab |
+| Ctrl+Alt+E | Pick one of the tab's repos to show |
+| Ctrl+Alt+Q, Ctrl+Alt+Shift+Q, Ctrl+Alt+PgDn/PgUp | Cycle the tab's repos |
+| Ctrl+Alt+G | Show the shown repo's lazygit zoomed, or park it again |
+| Ctrl+Alt+P | Pick a command for the shown repo, typed into the tab's terminal without Enter |
+| Ctrl+Alt+T | Show or hide the tab's terminal |
+| Ctrl+Alt+R | Pick a test recording, this tab's first, and open its player |
+| Ctrl+Alt+O | Open the overview |
+| Ctrl+Alt+Shift+T | Pick a tab by title |
+| Ctrl+Alt+Z | Zoom the focused pane |
+| Ctrl+Alt+H/J/K/L | Focus the pane in a direction |
+| Ctrl+Alt+X, Ctrl+Shift+W | Close the pane or tab without confirmation |
+
+The status bar lists the tab's repos with the shown one marked, and a bell
+marks its tab until visited.
 
 The end-to-end test is to edit smoothly while two agents work on different
 branches, jump to the one requesting input, review its changes, then return
@@ -50,11 +148,80 @@ to the original buffer and cursor position.
 
 ## Run the terminal prototype
 
-`hx-workspace` opens one GPUI terminal in the launching directory. With no
-arguments it starts Windows PowerShell on Windows or the user's shell on
-Unix. Pass an executable followed by its arguments to launch another program
-directly, including paths with spaces. The session ends when the window
-closes. A child that exits leaves its output and exit status visible.
+`hx-workspace` opens a GPUI window of terminal tabs in the launching
+directory, styled like the Windows Terminal profile used for comparison
+(Cascadia Mono 13pt, Campbell, steady bar cursor). A session bar across the
+top shows one card per tab, most recently prompted first. A child that exits
+with code 0 closes its pane; any other exit leaves the output and status
+visible. The window closes with its last pane.
+
+| Key | Action |
+| --- | --- |
+| Ctrl+Alt+N | New tab |
+| Ctrl+Alt+V, Ctrl+Alt+Shift+V | Split the focused pane right or down |
+| Ctrl+Alt+H/J/K/L | Focus the pane in a direction |
+| Ctrl+Alt+Z | Zoom the focused pane |
+| Ctrl+Alt+X, Ctrl+Shift+W | Close the pane or the tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next or previous card on the bar |
+| Alt+1 to Alt+9 | Go to a card by position (Ctrl+Alt+digit is AltGr) |
+
+`hxw`, built beside it and put first on every pane's PATH, controls the
+window over a Unix domain socket. Each pane gets `HX_WORKSPACE_SOCKET` and
+`HX_WORKSPACE_PANE`, so commands default to the pane they run in. Outside the
+window, set `HX_WORKSPACE_SOCKET` to `%LOCALAPPDATA%\hx-workspace\gui-<pid>.sock`.
+
+```powershell
+hxw spawn --split right --percent 40 -- hx .   # Helix beside this pane
+$lg = hxw spawn --parked --cwd C:\repo -- lazygit   # running, not shown; prints its id
+hxw show $lg --direction down --percent 35     # bring it in below this pane
+hxw park $lg; hxw zoom; hxw close $lg
+hxw send-text --pane 5 "dotnet build"          # typed, not run: no Enter
+hxw session --repo UCNP --summary "fix invoice export" --status working --prompted
+hxw attention                                  # mark this tab until visited
+hxw list                                       # panes and tabs as JSON
+```
+
+Session fields belong to the pane they are set on, so they follow it when
+it is parked or moved. A card shows the focused pane's session, else the
+first pane in the tab that has one, else the focused pane's terminal title.
+A tab is as recent as its most recently prompted pane. `--status` takes any
+text and colors `working`, `waiting`, `idle` and `exited` specially; typing
+into a pane whose session is `waiting` sets it back to `working`. A bell or
+desktop notification from a pane in another tab, or while the window is in
+the background, marks the tab for attention as well. Pane ids restart with
+the window for now.
+
+**Stacks** hold several layouts in one place, one shown at a time: one Helix
+per repo beside an agent, each with whatever is split into it. `hxw spawn
+--stack repos --split right --pane 1 -- hx .` creates the stack at the split,
+or adds a member to it (shown only when it takes focus). `hxw stack
+next|previous|show` and the `stack-next` binding switch members natively;
+the status line under the panes lists a tab's stacks with the shown member
+in brackets. **Owned panes** (`--owner ID`) close with their owner, so an
+agent's parked helpers never outlive it. **Metadata** (`--meta K=V`, `hxw
+meta`) and `--label` let scripts find panes again through `hxw list`, which
+also reports each pane's foreground process and whether it is busy.
+`hxw get-text` prints a pane's visible text.
+
+**Configuration** lives in `%APPDATA%\hx-workspace\config.json`
+(`~/.config/hx-workspace/config.json` elsewhere), `$HX_WORKSPACE_CONFIG`, or
+`--config PATH`. It sets the shell for splits, the program a new tab runs,
+and key bindings, which merge over the defaults above. A binding is a
+built-in action name, `{ "run": [argv] }` to start a program with the
+window's socket and the focused pane in its environment, or `{ "pick": … }`
+to show a fuzzy picker. A picker's command prints a JSON array; each item is
+shown by its `label` and chosen with the `run` template, whose `{field}`
+placeholders take the item's fields. `"command": "stack"` and `"tabs"` are
+built-in pickers. `"include"` loads another file first; strings can use
+`{config_dir}` and `{env:NAME}`. See `src/config.rs` for an example.
+
+With no arguments and no configured tab program it starts Windows
+PowerShell on Windows or the user's shell on Unix. Pass an executable
+followed by its arguments to launch another program in the first tab.
+
+The work profile (`env/home/hx-workspace/config.json` in the work
+environment) binds the WezTerm keys listed under Workflow scope to `ucn-task`
+and the built-in actions, and `ucn-task setup` points the config above at it.
 
 The prototype is a separate Cargo workspace. Its locked dependencies use
 the GPUI backend from `gpui-kit`, the terminal element from `gpui-cn`,
@@ -78,6 +245,14 @@ $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'rust-lld'
 cargo build --locked --release --target x86_64-pc-windows-msvc
 cargo test --locked --release --target x86_64-pc-windows-msvc --test terminal
 .\target\x86_64-pc-windows-msvc\release\hx-workspace.exe
+```
+
+Helix panes need `hx-pane` from the Helix workspace beside the executable
+(or set `"helix"` in the config to its path):
+
+```powershell
+cargo build --release --bin hx-pane   # in the repository root
+Copy-Item ..\target\release\hx-pane.exe .\target\x86_64-pc-windows-msvc\release\
 ```
 
 The build uses the checksum-verified prebuilt Ghostty static library and
