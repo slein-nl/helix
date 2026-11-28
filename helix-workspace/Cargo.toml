@@ -1,0 +1,14 @@
+[package]
+name = "hx-workspace"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MPL-2.0"
+publish = false
+
+# GPUI has a newer toolchain and a separate dependency graph from Helix.
+[workspace]
+
+[dependencies]
+gpui-cn = { version = "=0.9.0", default-features = false, features = ["ghostty"] }
+gpui-kit = { version = "=0.8.1", default-features = false, features = ["assets"] }

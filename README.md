@@ -73,6 +73,9 @@ font-size = 12
 font-feature = "-calt, -liga, -dlig"
 ```
 
+The [agent workspace plan and terminal prototype](docs/agent-workspace.md)
+cover the separate GPUI executable for running interactive shells and agents.
+
 [![Packaging status](https://repology.org/badge/vertical-allrepos/helix-editor.svg?exclude_unsupported=1)](https://repology.org/project/helix-editor/versions)
 
 # Contributing
