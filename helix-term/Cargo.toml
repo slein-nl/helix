@@ -35,10 +35,16 @@ default = ["git"]
 unicode-lines = ["helix-core/unicode-lines", "helix-view/unicode-lines"]
 integration = ["helix-event/integration_test"]
 git = ["helix-vcs/git"]
+gui = ["dep:cosmic-text", "dep:softbuffer", "dep:winit"]
 
 [[bin]]
 name = "hx"
 path = "src/main.rs"
+
+[[bin]]
+name = "hx-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
 
 [dependencies]
 helix-stdx = { path = "../helix-stdx" }
@@ -51,6 +57,9 @@ helix-vcs = { path = "../helix-vcs" }
 helix-loader = { path = "../helix-loader" }
 
 anyhow = "1"
+cosmic-text = { version = "0.14", optional = true }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
+winit = { version = "0.30", optional = true }
 
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "time", "process", "macros", "fs", "parking_lot"] }
 tui = { path = "../helix-tui", package = "helix-tui", default-features = false, features = ["termina", "crossterm"] }

@@ -48,6 +48,7 @@ pub struct Job {
 }
 
 pub struct Jobs {
+    pub(crate) can_suspend: bool,
     /// jobs that need to complete before we exit.
     pub wait_futures: FuturesUnordered<JobFuture>,
     pub callbacks: Receiver<Callback>,
@@ -84,6 +85,7 @@ impl Jobs {
         let _ = JOB_QUEUE.set(tx);
         let status_messages = helix_event::status::setup();
         Self {
+            can_suspend: false,
             wait_futures: FuturesUnordered::new(),
             callbacks: rx,
             status_messages,

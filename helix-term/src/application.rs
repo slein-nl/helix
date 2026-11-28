@@ -17,12 +17,12 @@ use helix_view::{
     Align, Editor,
 };
 use serde_json::json;
-use tui::backend::Backend;
 
 use crate::{
     args::Args,
     compositor::{Compositor, Event},
     config::Config,
+    frontend::{terminal::TerminalFrontend, Frontend, FrontendEvent},
     handlers,
     job::Jobs,
     keymap::Keymaps,
@@ -30,54 +30,18 @@ use crate::{
 };
 
 use log::{debug, error, info, warn};
-use std::{
-    io::{stdin, IsTerminal},
-    path::Path,
-    sync::Arc,
-};
+use std::{io, path::Path, sync::Arc};
 
-#[cfg_attr(windows, allow(unused_imports))]
-use anyhow::{Context, Error};
+use anyhow::Error;
 
-#[cfg(not(windows))]
-use {signal_hook::consts::signal, signal_hook_tokio::Signals};
-#[cfg(windows)]
-type Signals = futures_util::stream::Empty<()>;
-
-#[cfg(all(not(windows), not(feature = "integration")))]
-use tui::backend::TerminaBackend;
-
-#[cfg(all(windows, not(feature = "integration")))]
-use tui::backend::CrosstermBackend;
-
-#[cfg(feature = "integration")]
-use tui::backend::TestBackend;
-
-#[cfg(all(not(windows), not(feature = "integration")))]
-type TerminalBackend = TerminaBackend;
-#[cfg(all(windows, not(feature = "integration")))]
-type TerminalBackend = CrosstermBackend<std::io::Stdout>;
-#[cfg(feature = "integration")]
-type TerminalBackend = TestBackend;
-
-#[cfg(not(windows))]
-type TerminalEvent = termina::Event;
-#[cfg(windows)]
-type TerminalEvent = crossterm::event::Event;
-
-type Terminal = tui::terminal::Terminal<TerminalBackend>;
-
-pub struct Application {
+pub struct Application<F = TerminalFrontend> {
     compositor: Compositor,
-    terminal: Terminal,
+    frontend: F,
     pub editor: Editor,
 
     config: Arc<ArcSwap<Config>>,
-
-    signals: Signals,
     jobs: Jobs,
     lsp_progress: LspProgressMap,
-
     theme_mode: Option<theme::Mode>,
 }
 
@@ -111,7 +75,7 @@ fn setup_integration_logging() {
     crate::logging::init_stdout(level);
 }
 
-impl Application {
+impl Application<TerminalFrontend> {
     pub fn new(
         args: Args,
         config: Config,
@@ -121,24 +85,45 @@ impl Application {
         #[cfg(feature = "integration")]
         setup_integration_logging();
 
+        let frontend = TerminalFrontend::new(&config.editor)?;
+        let mut app = Self::with_frontend(
+            args,
+            config,
+            lang_loader,
+            workspace_trust,
+            frontend,
+            TerminalFrontend::read_stdin(),
+        )?;
+        app.jobs.can_suspend = true;
+        Ok(app)
+    }
+
+    pub async fn run_terminal(&mut self) -> Result<i32, Error> {
+        let mut events = self.frontend.events()?;
+        self.frontend.claim()?;
+        let result = self.run(&mut events).await;
+        self.frontend.restore()?;
+        result
+    }
+}
+
+impl<F: Frontend> Application<F> {
+    pub fn with_frontend(
+        args: Args,
+        mut config: Config,
+        lang_loader: syntax::Loader,
+        workspace_trust: helix_loader::workspace_trust::WorkspaceTrust,
+        frontend: F,
+        read_stdin: bool,
+    ) -> Result<Self, Error> {
         use helix_view::editor::Action;
 
         let mut theme_parent_dirs = vec![helix_loader::config_dir()];
         theme_parent_dirs.extend(helix_loader::runtime_dirs().iter().cloned());
         let theme_loader = theme::Loader::new(&theme_parent_dirs);
-
-        #[cfg(all(not(windows), not(feature = "integration")))]
-        let backend = TerminaBackend::new((&config.editor).into())
-            .context("failed to create terminal backend")?;
-        #[cfg(all(windows, not(feature = "integration")))]
-        let backend = CrosstermBackend::new(std::io::stdout(), (&config.editor).into());
-
-        #[cfg(feature = "integration")]
-        let backend = TestBackend::new(120, 150);
-
-        let theme_mode = backend.get_theme_mode();
-        let mut terminal = Terminal::new(backend)?;
-        let area = terminal.size();
+        let theme_mode = frontend.theme_mode();
+        let area = frontend.area();
+        frontend.prepare_config(&mut config.editor);
         let mut compositor = Compositor::new(area);
         let config = Arc::new(ArcSwap::from_pointee(config));
         let handlers = handlers::setup(config.clone());
@@ -152,7 +137,7 @@ impl Application {
             handlers,
             workspace_trust,
         );
-        Self::load_configured_theme(&mut editor, &config.load(), &mut terminal, theme_mode);
+        Self::load_configured_theme(&mut editor, &config.load(), &frontend, theme_mode);
 
         let keys = Box::new(Map::new(Arc::clone(&config), |config: &Config| {
             &config.keys
@@ -279,7 +264,7 @@ impl Application {
             } else {
                 editor.new_file(Action::VerticalSplit);
             }
-        } else if stdin().is_terminal() || cfg!(feature = "integration") {
+        } else if !read_stdin {
             editor.new_file(Action::VerticalSplit);
         } else {
             editor
@@ -287,24 +272,11 @@ impl Application {
                 .unwrap_or_else(|_| editor.new_file(Action::VerticalSplit));
         }
 
-        #[cfg(windows)]
-        let signals = futures_util::stream::empty();
-        #[cfg(not(windows))]
-        let signals = Signals::new([
-            signal::SIGTSTP,
-            signal::SIGCONT,
-            signal::SIGUSR1,
-            signal::SIGTERM,
-            signal::SIGINT,
-        ])
-        .context("build signal handler")?;
-
         let app = Self {
             compositor,
-            terminal,
+            frontend,
             editor,
             config,
-            signals,
             jobs,
             lsp_progress: LspProgressMap::new(),
             theme_mode,
@@ -314,41 +286,61 @@ impl Application {
     }
 
     async fn render(&mut self) {
-        if self.compositor.full_redraw {
-            self.terminal.clear().expect("Cannot clear the terminal");
-            self.compositor.full_redraw = false;
-        }
+        helix_event::start_frame();
+        self.editor.needs_redraw = false;
 
+        let clear = std::mem::take(&mut self.compositor.full_redraw);
+        let captures_layout = self.frontend.captures_layout();
+        let preview_prompt = captures_layout
+            && self.compositor.layer_count() == 2
+            && self
+                .compositor
+                .find::<ui::Prompt>()
+                .and_then(|prompt| prompt.document_preview_bound())
+                .is_some();
+        if captures_layout {
+            let editor_visible = self.compositor.layer_count() == 1 || preview_prompt;
+            if let Some(view) = self.compositor.find::<ui::EditorView>() {
+                view.capture_frame_layout(editor_visible);
+            }
+        }
+        let surface = self
+            .frontend
+            .prepare_frame(clear)
+            .expect("unable to prepare frame");
+        let area = surface.area;
+        self.compositor.resize(area);
         let mut cx = crate::compositor::Context {
             editor: &mut self.editor,
             jobs: &mut self.jobs,
             scroll: None,
         };
-
-        helix_event::start_frame();
-        cx.editor.needs_redraw = false;
-
-        let area = self
-            .terminal
-            .autoresize()
-            .expect("Unable to determine terminal size");
-
-        // TODO: need to recalculate view tree if necessary
-
-        let surface = self.terminal.current_buffer_mut();
-
         self.compositor.render(area, surface, &mut cx);
         let (pos, kind) = self.compositor.cursor(area, &self.editor);
-        // reset cursor cache
+        let layout = if captures_layout {
+            let prompt_top = if preview_prompt {
+                self.compositor
+                    .find::<ui::Prompt>()
+                    .and_then(|prompt| prompt.document_preview_bound())
+            } else {
+                None
+            };
+            self.compositor
+                .find::<ui::EditorView>()
+                .and_then(|view| view.take_frame_layout(&self.editor, prompt_top))
+        } else {
+            None
+        };
         self.editor.cursor_cache.reset();
-
-        let pos = pos.map(|pos| (pos.col as u16, pos.row as u16));
-        self.terminal.draw(pos, kind).unwrap();
+        let background = self.editor.theme.get("ui.background").bg;
+        self.frontend
+            .present(pos, kind, background, layout)
+            .expect("unable to present frame");
     }
 
     pub async fn event_loop<S>(&mut self, input_stream: &mut S)
     where
-        S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
+        S: Stream<Item = io::Result<F::Input>> + Unpin,
     {
         self.render().await;
 
@@ -361,7 +353,7 @@ impl Application {
 
     pub async fn event_loop_until_idle<S>(&mut self, input_stream: &mut S) -> bool
     where
-        S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
+        S: Stream<Item = io::Result<F::Input>> + Unpin,
     {
         loop {
             if self.editor.should_close() {
@@ -373,13 +365,23 @@ impl Application {
             tokio::select! {
                 biased;
 
-                Some(signal) = self.signals.next() => {
-                    if !self.handle_signals(signal).await {
+                event = input_stream.next() => {
+                    let Some(event) = event else {
                         return false;
                     };
-                }
-                Some(event) = input_stream.next() => {
-                    self.handle_terminal_events(event).await;
+                    match event.and_then(|input| self.frontend.handle_input(input)) {
+                        Ok(Some(event)) => {
+                            if !self.handle_frontend_event(event).await {
+                                return false;
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(err) => {
+                            log::error!("Frontend input failed: {err}");
+                            self.editor.exit_code = 1;
+                            return false;
+                        }
+                    }
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
                     if let Some(job) = self.jobs.handle_callback(&mut self.editor, &mut self.compositor, Ok(Some(callback))) {
@@ -441,13 +443,14 @@ impl Application {
             ConfigEvent::Update(editor_config) => {
                 let mut app_config = (*self.config.load().clone()).clone();
                 app_config.editor = *editor_config;
-                if let Err(err) = self.terminal.reconfigure((&app_config.editor).into()) {
+                self.frontend.prepare_config(&mut app_config.editor);
+                if let Err(err) = self.frontend.reconfigure(&app_config) {
                     self.editor.set_error(err.to_string());
                 };
                 self.config.store(Arc::new(app_config));
             }
             ConfigEvent::ThemeChanged => {
-                let _ = self.terminal.backend_mut().set_background_color(
+                let _ = self.frontend.set_background_color(
                     self.editor
                         .theme
                         .try_get_exact("ui.background")
@@ -471,8 +474,9 @@ impl Application {
 
     fn refresh_config(&mut self) {
         let mut refresh_config = || -> Result<(), Error> {
-            let default_config = Config::load_default()
+            let mut default_config = Config::load_default()
                 .map_err(|err| anyhow::anyhow!("Failed to load config: {}", err))?;
+            self.frontend.prepare_config(&mut default_config.editor);
 
             // Apply any change to editor.workspace_trust before reading local language config.
             self.editor
@@ -487,7 +491,7 @@ impl Application {
             Self::load_configured_theme(
                 &mut self.editor,
                 &default_config,
-                &mut self.terminal,
+                &self.frontend,
                 self.theme_mode,
             );
 
@@ -505,7 +509,7 @@ impl Application {
                 document.replace_diagnostics(diagnostics, &[], None);
             }
 
-            self.terminal.reconfigure((&default_config.editor).into())?;
+            self.frontend.reconfigure(&default_config)?;
             // Store new config
             self.config.store(Arc::new(default_config));
             Ok(())
@@ -525,12 +529,10 @@ impl Application {
     fn load_configured_theme(
         editor: &mut Editor,
         config: &Config,
-        terminal: &mut Terminal,
+        frontend: &F,
         mode: Option<theme::Mode>,
     ) {
-        let true_color = terminal.backend().supports_true_color()
-            || config.editor.true_color
-            || crate::true_color();
+        let true_color = frontend.supports_true_color() || config.editor.true_color;
         let theme = config
             .theme
             .as_ref()
@@ -558,77 +560,6 @@ impl Application {
             })
             .unwrap_or_else(|| editor.theme_loader.default_theme(true_color));
         let _ = editor.set_theme(theme);
-    }
-
-    #[cfg(windows)]
-    // no signal handling available on windows
-    pub async fn handle_signals(&mut self, _signal: ()) -> bool {
-        true
-    }
-
-    #[cfg(not(windows))]
-    pub async fn handle_signals(&mut self, signal: i32) -> bool {
-        match signal {
-            signal::SIGTSTP => {
-                self.restore_term().unwrap();
-
-                // SAFETY:
-                //
-                // - helix must have permissions to send signals to all processes in its signal
-                //   group, either by already having the requisite permission, or by having the
-                //   user's UID / EUID / SUID match that of the receiving process(es).
-                let res = unsafe {
-                    // A pid of 0 sends the signal to the entire process group, allowing the user to
-                    // regain control of their terminal if the editor was spawned under another process
-                    // (e.g. when running `git commit`).
-                    //
-                    // We have to send SIGSTOP (not SIGTSTP) to the entire process group, because,
-                    // as mentioned above, the terminal will get stuck if `helix` was spawned from
-                    // an external process and that process waits for `helix` to complete. This may
-                    // be an issue with signal-hook-tokio, but the author of signal-hook believes it
-                    // could be a tokio issue instead:
-                    // https://github.com/vorner/signal-hook/issues/132
-                    libc::kill(0, signal::SIGSTOP)
-                };
-
-                if res != 0 {
-                    let err = std::io::Error::last_os_error();
-                    eprintln!("{}", err);
-                    let res = err.raw_os_error().unwrap_or(1);
-                    std::process::exit(res);
-                }
-            }
-            signal::SIGCONT => {
-                // Copy/Paste from same issue from neovim:
-                // https://github.com/neovim/neovim/issues/12322
-                // https://github.com/neovim/neovim/pull/13084
-                for retries in 1..=10 {
-                    match self.terminal.claim() {
-                        Ok(()) => break,
-                        Err(err) if retries == 10 => panic!("Failed to claim terminal: {}", err),
-                        Err(_) => continue,
-                    }
-                }
-
-                // redraw the terminal
-                let area = self.terminal.size();
-                self.compositor.resize(area);
-                self.terminal.clear().expect("couldn't clear terminal");
-
-                self.render().await;
-            }
-            signal::SIGUSR1 => {
-                self.refresh_config();
-                self.render().await;
-            }
-            signal::SIGTERM | signal::SIGINT => {
-                self.restore_term().unwrap();
-                return false;
-            }
-            _ => unreachable!(),
-        }
-
-        true
     }
 
     pub async fn handle_idle_timeout(&mut self) {
@@ -883,47 +814,53 @@ impl Application {
         false
     }
 
-    pub async fn handle_terminal_events(&mut self, event: std::io::Result<TerminalEvent>) {
-        #[cfg(not(windows))]
-        use termina::escape::csi;
-
+    fn dispatch_input(&mut self, event: Event) -> bool {
+        if let Event::Resize(cols, rows) = event {
+            let area = Rect::new(0, 0, cols, rows);
+            self.frontend
+                .resize(area)
+                .expect("unable to resize frontend");
+            self.compositor.resize(area);
+        }
         let mut cx = crate::compositor::Context {
             editor: &mut self.editor,
             jobs: &mut self.jobs,
             scroll: None,
         };
-        // Handle key events
-        let should_redraw = match event.unwrap() {
-            #[cfg(not(windows))]
-            termina::Event::WindowResized(termina::WindowSize { rows, cols, .. }) => {
-                self.terminal
-                    .resize(Rect::new(0, 0, cols, rows))
-                    .expect("Unable to resize terminal");
+        self.compositor.handle_event(&event, &mut cx)
+    }
 
-                let area = self.terminal.size();
-
-                self.compositor.resize(area);
-
-                self.compositor
-                    .handle_event(&Event::Resize(cols, rows), &mut cx)
+    async fn handle_frontend_event(&mut self, event: FrontendEvent) -> bool {
+        let should_redraw = match event {
+            FrontendEvent::Input(event) => self.dispatch_input(event),
+            FrontendEvent::PasteClipboard => {
+                let contents = self
+                    .editor
+                    .config()
+                    .clipboard_provider
+                    .get_contents(&helix_view::clipboard::ClipboardType::Clipboard);
+                match contents {
+                    Ok(contents) => self.dispatch_input(Event::Paste(contents)),
+                    Err(err) => {
+                        self.editor
+                            .set_error(format!("Unable to paste from clipboard: {err}"));
+                        true
+                    }
+                }
             }
-            #[cfg(not(windows))]
-            // Ignore keyboard release events.
-            termina::Event::Key(termina::event::KeyEvent {
-                kind: termina::event::KeyEventKind::Release,
-                ..
-            }) => false,
-            #[cfg(not(windows))]
-            termina::Event::Csi(csi::Csi::Mode(csi::Mode::ReportTheme(mode))) => {
+            FrontendEvent::ThemeChanged(mode) => {
+                let changed = self.theme_mode.replace(mode) != Some(mode);
                 let config = self.config.load();
-                let mode = mode.into();
-                let mode_changed = self.theme_mode.as_ref().is_none_or(|m| m != &mode);
-                if mode_changed && config.theme.as_ref().is_some_and(|t| t.is_adaptive()) {
-                    self.theme_mode = Some(mode);
+                if changed
+                    && config
+                        .theme
+                        .as_ref()
+                        .is_some_and(|theme| theme.is_adaptive())
+                {
                     Self::load_configured_theme(
                         &mut self.editor,
                         &config,
-                        &mut self.terminal,
+                        &self.frontend,
                         self.theme_mode,
                     );
                     true
@@ -931,33 +868,29 @@ impl Application {
                     false
                 }
             }
-            #[cfg(windows)]
-            TerminalEvent::Resize(width, height) => {
-                self.terminal
-                    .resize(Rect::new(0, 0, width, height))
-                    .expect("Unable to resize terminal");
-
-                let area = self.terminal.size();
-
-                self.compositor.resize(area);
-
-                self.compositor
-                    .handle_event(&Event::Resize(width, height), &mut cx)
+            FrontendEvent::Redraw => true,
+            FrontendEvent::ReloadConfig => {
+                self.refresh_config();
+                true
             }
-            #[cfg(windows)]
-            // Ignore keyboard release events.
-            crossterm::event::Event::Key(crossterm::event::KeyEvent {
-                kind: crossterm::event::KeyEventKind::Release,
-                ..
-            }) => false,
-            #[cfg(not(windows))]
-            event if event.is_escape() => false,
-            event => self.compositor.handle_event(&event.into(), &mut cx),
+            FrontendEvent::CloseRequested => {
+                let mut cx = crate::compositor::Context {
+                    editor: &mut self.editor,
+                    jobs: &mut self.jobs,
+                    scroll: None,
+                };
+                if let Err(err) = crate::commands::quit_all_impl(&mut cx, false) {
+                    cx.editor.set_error(err.to_string());
+                }
+                true
+            }
+            FrontendEvent::Exit => return false,
         };
 
         if should_redraw && !self.editor.should_close() {
             self.render().await;
         }
+        true
     }
 
     pub async fn handle_language_server_message(
@@ -1456,68 +1389,13 @@ impl Application {
         lsp::ShowDocumentResult { success: true }
     }
 
-    fn restore_term(&mut self) -> std::io::Result<()> {
-        use helix_view::graphics::CursorKind;
-        self.terminal
-            .backend_mut()
-            .show_cursor(CursorKind::Block)
-            .ok();
-        self.terminal.restore()
-    }
-
-    #[cfg(all(not(feature = "integration"), not(windows)))]
-    pub fn event_stream(&self) -> impl Stream<Item = std::io::Result<TerminalEvent>> + Unpin {
-        use termina::{escape::csi, Terminal as _};
-        let reader = self.terminal.backend().terminal().event_reader();
-        termina::EventStream::new(reader, |event| {
-            // Accept either non-escape sequences or theme mode updates.
-            !event.is_escape()
-                || matches!(
-                    event,
-                    termina::Event::Csi(csi::Csi::Mode(csi::Mode::ReportTheme(_)))
-                )
-        })
-    }
-
-    #[cfg(all(not(feature = "integration"), windows))]
-    pub fn event_stream(&self) -> impl Stream<Item = std::io::Result<TerminalEvent>> + Unpin {
-        crossterm::event::EventStream::new()
-    }
-
-    #[cfg(feature = "integration")]
-    pub fn event_stream(&self) -> impl Stream<Item = std::io::Result<TerminalEvent>> + Unpin {
-        use std::{
-            pin::Pin,
-            task::{Context, Poll},
-        };
-
-        /// A dummy stream that never polls as ready.
-        pub struct DummyEventStream;
-
-        impl Stream for DummyEventStream {
-            type Item = std::io::Result<TerminalEvent>;
-
-            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-                Poll::Pending
-            }
-        }
-
-        DummyEventStream
-    }
-
     pub async fn run<S>(&mut self, input_stream: &mut S) -> Result<i32, Error>
     where
-        S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
+        S: Stream<Item = io::Result<F::Input>> + Unpin,
     {
-        self.terminal.claim()?;
-
         self.event_loop(input_stream).await;
 
-        let close_errs = self.close().await;
-
-        self.restore_term()?;
-
-        for err in close_errs {
+        for err in self.close().await {
             self.editor.exit_code = 1;
             eprintln!("Error: {}", err);
         }

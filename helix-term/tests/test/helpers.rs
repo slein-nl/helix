@@ -8,20 +8,21 @@ use std::{
 use anyhow::bail;
 use helix_core::{diagnostic::Severity, test, Selection, Transaction};
 use helix_loader::workspace_trust::WorkspaceTrust;
-use helix_term::{application::Application, args::Args, config::Config, keymap::merge_keys};
+use helix_term::{
+    application::Application,
+    args::Args,
+    config::Config,
+    frontend::{terminal::TerminalInput, FrontendEvent},
+    keymap::merge_keys,
+};
 use helix_view::{
     current_ref, doc,
     editor::{ImplicitTrustLevelConfig, LspConfig, WordCompletion, WorkspaceTrustConfig},
-    input::parse_macro,
+    input::{parse_macro, Event},
     Editor,
 };
 use tempfile::NamedTempFile;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-#[cfg(windows)]
-use crossterm::event::{Event, KeyEvent};
-#[cfg(not(windows))]
-use termina::event::{Event, KeyEvent};
 
 /// Specify how to set up the input text with line feeds
 #[derive(Clone, Debug)]
@@ -135,9 +136,9 @@ pub async fn test_key_sequences(
 
         if let Some(in_keys) = in_keys {
             for key_event in parse_macro(in_keys)?.into_iter() {
-                let key = Event::Key(KeyEvent::from(key_event));
+                let key = Event::Key(key_event);
                 log::trace!("sending key: {:?}", key);
-                tx.send(Ok(key))?;
+                tx.send(Ok(TerminalInput::Event(FrontendEvent::Input(key))))?;
             }
         }
 
@@ -171,7 +172,9 @@ pub async fn test_key_sequences(
 
     if !should_exit {
         for key_event in parse_macro("<esc>:q!<ret>")?.into_iter() {
-            tx.send(Ok(Event::Key(KeyEvent::from(key_event))))?;
+            tx.send(Ok(TerminalInput::Event(FrontendEvent::Input(Event::Key(
+                key_event,
+            )))))?;
         }
 
         let event_loop = app.event_loop(&mut rx_stream);
@@ -443,9 +446,8 @@ impl AppBuilder {
 }
 
 pub async fn run_event_loop_until_idle(app: &mut Application) {
-    let (_, rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut rx_stream = UnboundedReceiverStream::new(rx);
-    app.event_loop_until_idle(&mut rx_stream).await;
+    app.event_loop_until_idle(&mut futures_util::stream::pending())
+        .await;
 }
 
 pub fn assert_file_has_content(file: &mut NamedTempFile, content: &str) -> anyhow::Result<()> {

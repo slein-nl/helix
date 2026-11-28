@@ -3,10 +3,12 @@ extern crate helix_view;
 
 pub mod application;
 pub mod args;
+pub mod cli;
 pub mod commands;
 pub mod compositor;
 pub mod config;
 pub mod events;
+pub mod frontend;
 pub mod health;
 pub mod job;
 pub mod keymap;

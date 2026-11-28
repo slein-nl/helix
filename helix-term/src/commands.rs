@@ -6943,6 +6943,9 @@ fn shell_prompt_for_behavior(cx: &mut Context, prompt: Cow<'static, str>, behavi
 fn suspend(_cx: &mut Context) {
     #[cfg(not(windows))]
     {
+        if !_cx.jobs.can_suspend {
+            return;
+        }
         // SAFETY: These are calls to standard POSIX functions.
         // Unsafe is necessary since we are calling outside of Rust.
         let is_session_leader = unsafe { libc::getpid() == libc::getsid(0) };

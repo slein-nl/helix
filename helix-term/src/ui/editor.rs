@@ -1,3 +1,4 @@
+use crate::frontend::frame::{FrameCursor, FrameLayout, FramePane};
 use crate::{
     commands::{self, OnKeyCallback, OnKeyCallbackKind},
     compositor::{Component, Context, Event, EventResult},
@@ -44,6 +45,7 @@ pub struct EditorView {
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
+    frame_panes: Option<Vec<FramePane>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,7 @@ impl EditorView {
             completion: None,
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
+            frame_panes: None,
         }
     }
 
@@ -74,7 +77,34 @@ impl EditorView {
         &mut self.spinners
     }
 
-    pub fn render_view(
+    pub(crate) fn capture_frame_layout(&mut self, unobstructed: bool) {
+        self.frame_panes =
+            (unobstructed && self.terminal_focused && self.completion.is_none()).then(Vec::new);
+    }
+
+    pub(crate) fn take_frame_layout(
+        &mut self,
+        editor: &Editor,
+        prompt_top: Option<u16>,
+    ) -> Option<FrameLayout> {
+        let panes = self.frame_panes.take()?;
+        let theme = &editor.theme;
+        let highlight = Self::primary_cursor_highlight(editor.mode(), theme);
+        let (position, kind) = editor.cursor();
+        Some(FrameLayout {
+            panes,
+            focused: editor.tree.focus,
+            cursor: position.map(|position| FrameCursor {
+                position,
+                kind,
+                style: Some(theme.highlight(highlight)),
+            }),
+            prompt_top,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_view(
         &self,
         editor: &Editor,
         doc: &Document,
@@ -82,7 +112,9 @@ impl EditorView {
         viewport: Rect,
         surface: &mut Surface,
         is_focused: bool,
+        row_anchors: Option<&mut [Option<usize>]>,
     ) {
+        let external_cursor = row_anchors.is_some();
         let inner = view.inner_area(doc);
         let area = view.area;
         let theme = &editor.theme;
@@ -369,7 +401,7 @@ impl EditorView {
                 view,
                 theme,
                 &config.cursor_shape,
-                self.terminal_focused,
+                self.terminal_focused && !external_cursor,
             ));
             if let Some(overlay) = Self::highlight_focused_view_elements(view, doc, theme) {
                 overlays.push(overlay);
@@ -424,6 +456,7 @@ impl EditorView {
             overlays,
             theme,
             decorations,
+            row_anchors,
         );
 
         // if we're not at the edge of the screen, draw a right border
@@ -762,10 +795,6 @@ impl EditorView {
         let base_cursor_scope = theme
             .find_highlight_exact("ui.cursor")
             .unwrap_or(selection_scope);
-        let base_primary_cursor_scope = theme
-            .find_highlight("ui.cursor.primary")
-            .unwrap_or(base_cursor_scope);
-
         let cursor_scope = match mode {
             Mode::Insert => theme.find_highlight_exact("ui.cursor.insert"),
             Mode::Select => theme.find_highlight_exact("ui.cursor.select"),
@@ -773,12 +802,7 @@ impl EditorView {
         }
         .unwrap_or(base_cursor_scope);
 
-        let primary_cursor_scope = match mode {
-            Mode::Insert => theme.find_highlight_exact("ui.cursor.primary.insert"),
-            Mode::Select => theme.find_highlight_exact("ui.cursor.primary.select"),
-            Mode::Normal => theme.find_highlight_exact("ui.cursor.primary.normal"),
-        }
-        .unwrap_or(base_primary_cursor_scope);
+        let primary_cursor_scope = Self::primary_cursor_highlight(mode, theme);
 
         let mut spans = Vec::new();
         for (i, range) in selection.iter().enumerate() {
@@ -841,6 +865,20 @@ impl EditorView {
         }
 
         OverlayHighlights::Heterogenous { highlights: spans }
+    }
+
+    fn primary_cursor_highlight(mode: Mode, theme: &Theme) -> helix_core::syntax::Highlight {
+        let scope = match mode {
+            Mode::Insert => "ui.cursor.primary.insert",
+            Mode::Select => "ui.cursor.primary.select",
+            Mode::Normal => "ui.cursor.primary.normal",
+        };
+        theme
+            .find_highlight_exact(scope)
+            .or_else(|| theme.find_highlight("ui.cursor.primary"))
+            .or_else(|| theme.find_highlight_exact("ui.cursor"))
+            .or_else(|| theme.find_highlight_exact("ui.selection"))
+            .expect("could not find cursor or selection scope in the theme")
     }
 
     /// Render brace match, etc (meant for the focused view only)
@@ -1857,10 +1895,37 @@ impl Component for EditorView {
         let focus = cx.editor.tree.focus;
         cx.editor.sync_diff_scroll(focus);
 
+        if config.auto_info && cx.editor.autoinfo.is_some() {
+            self.frame_panes = None;
+        }
+        let mut panes = self.frame_panes.take();
         for (view, is_focused) in cx.editor.tree.views() {
             let doc = cx.editor.document(view.doc).unwrap();
-            self.render_view(cx.editor, doc, view, area, surface, is_focused);
+            let pane = panes.as_mut().map(|panes| {
+                let area = view.area.clip_bottom(1);
+                let offset = doc.view_offset(view.id);
+                panes.push(FramePane {
+                    id: view.id,
+                    document: view.doc,
+                    version: doc.version(),
+                    area,
+                    offset,
+                    anchor_line: doc.text().char_to_line(offset.anchor),
+                    rows: vec![None; usize::from(area.height)],
+                });
+                panes.last_mut().unwrap()
+            });
+            self.render_view(
+                cx.editor,
+                doc,
+                view,
+                area,
+                surface,
+                is_focused,
+                pane.map(|pane| pane.rows.as_mut_slice()),
+            );
         }
+        self.frame_panes = panes;
 
         if config.auto_info {
             if let Some(mut info) = cx.editor.autoinfo.take() {
@@ -1951,6 +2016,9 @@ impl Component for EditorView {
     }
 
     fn cursor(&self, _area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
+        if self.frame_panes.is_some() {
+            return editor.cursor();
+        }
         match editor.cursor() {
             // all block cursors are drawn manually
             (pos, CursorKind::Block) => {

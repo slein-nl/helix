@@ -187,7 +187,8 @@ pub fn raw_regex_prompt(
             }
         },
     )
-    .with_language("regex", std::sync::Arc::clone(&cx.editor.syn_loader));
+    .with_language("regex", std::sync::Arc::clone(&cx.editor.syn_loader))
+    .with_document_preview();
     // Calculate initial completion
     prompt.recalculate_completion(cx.editor);
     // prompt

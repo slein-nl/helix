@@ -47,6 +47,32 @@ Note: Only certain languages have indentation definitions at the moment. Check
 
 [Installation documentation](https://docs.helix-editor.com/install.html).
 
+This fork includes an experimental desktop frontend. From a source checkout, run:
+
+```sh
+cargo run -p helix-term --features gui --bin hx-gui -- path/to/file
+```
+
+`hx-gui` reads your Helix configuration and accepts the usual file and diff
+arguments. It animates the primary cursor and vertical scrolling. Themes with
+an unset background use pure black in the window. Clipboard paste uses the
+configured Helix clipboard provider. The window shortcut is `Ctrl+Shift+V`,
+or `Cmd+V` on macOS.
+
+To use your terminal's font settings, add a `[gui]` table to Helix's
+`config.toml`. Font sizes are in points. On Linux, `hx-gui` uses Fontconfig
+to resolve family names and aliases such as `monospace` when `fc-match`
+is available. Run `:config-reload` to apply changes to an open window.
+OpenType features apply within each cell. The grid keeps ligatures that
+span multiple cells disabled.
+
+```toml
+[gui]
+font-family = "monospace"
+font-size = 12
+font-feature = "-calt, -liga, -dlig"
+```
+
 [![Packaging status](https://repology.org/badge/vertical-allrepos/helix-editor.svg?exclude_unsupported=1)](https://repology.org/project/helix-editor/versions)
 
 # Contributing

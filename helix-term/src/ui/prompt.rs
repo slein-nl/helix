@@ -37,6 +37,8 @@ pub struct Prompt {
     anchor: usize,
     truncate_start: bool,
     truncate_end: bool,
+    preview_document: bool,
+    overlay_top: u16,
     // ---
     completion: Vec<Completion>,
     selection: Option<usize>,
@@ -94,6 +96,8 @@ impl Prompt {
             anchor: 0,
             truncate_start: false,
             truncate_end: false,
+            preview_document: false,
+            overlay_top: 0,
             completion: Vec::new(),
             selection: None,
             history_register,
@@ -131,6 +135,15 @@ impl Prompt {
     ) -> Self {
         self.language = Some((language, loader));
         self
+    }
+
+    pub(crate) fn with_document_preview(mut self) -> Self {
+        self.preview_document = true;
+        self
+    }
+
+    pub(crate) fn document_preview_bound(&self) -> Option<u16> {
+        self.preview_document.then_some(self.overlay_top)
     }
 
     pub fn line(&self) -> &String {
@@ -432,6 +445,7 @@ impl Prompt {
             area.width,
             height,
         );
+        self.overlay_top = completion_area.top();
 
         if completion_area.height > 0 && !self.completion.is_empty() {
             let area = completion_area;
@@ -496,6 +510,7 @@ impl Prompt {
                 max_width,
                 height + vertical_padding * 2,
             ));
+            self.overlay_top = self.overlay_top.min(area.top());
 
             let background = theme.get("ui.help");
             surface.clear_with(area, background);

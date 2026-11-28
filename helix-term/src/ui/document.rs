@@ -65,6 +65,7 @@ pub fn render_document(
     overlay_highlights: Vec<syntax::OverlayHighlights>,
     theme: &Theme,
     decorations: DecorationManager,
+    row_anchors: Option<&mut [Option<usize>]>,
 ) {
     let mut renderer = TextRenderer::new(
         surface,
@@ -73,6 +74,7 @@ pub fn render_document(
         Position::new(offset.vertical_offset, offset.horizontal_offset),
         viewport,
     );
+    renderer.row_anchors = row_anchors;
     render_text(
         &mut renderer,
         doc.text().slice(..),
@@ -155,6 +157,18 @@ pub fn render_text(
             decorations.decorate_line(renderer, last_line_pos);
         }
 
+        if !grapheme.is_virtual() {
+            if let Some(row) = grapheme.visual_pos.row.checked_sub(renderer.offset.row) {
+                if let Some(anchor) = renderer
+                    .row_anchors
+                    .as_mut()
+                    .and_then(|rows| rows.get_mut(row))
+                {
+                    anchor.get_or_insert(grapheme.char_idx);
+                }
+            }
+        }
+
         // acquire the correct grapheme style
         while grapheme.char_idx >= syntax_highlighter.pos {
             syntax_highlighter.advance();
@@ -201,6 +215,7 @@ pub fn render_text(
 #[derive(Debug)]
 pub struct TextRenderer<'a> {
     surface: &'a mut Surface,
+    row_anchors: Option<&'a mut [Option<usize>]>,
     pub text_style: Style,
     pub whitespace_style: Style,
     pub indent_guide_char: String,
@@ -274,6 +289,7 @@ impl<'a> TextRenderer<'a> {
 
         TextRenderer {
             surface,
+            row_anchors: None,
             indent_guide_char: editor_config.indent_guides.character.into(),
             newline,
             nbsp,
