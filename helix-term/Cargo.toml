@@ -35,7 +35,7 @@ default = ["git"]
 unicode-lines = ["helix-core/unicode-lines", "helix-view/unicode-lines"]
 integration = ["helix-event/integration_test"]
 git = ["helix-vcs/git"]
-gui = ["dep:cosmic-text", "dep:softbuffer", "dep:winit"]
+gui = ["dep:cosmic-text", "dep:softbuffer", "dep:tempfile", "dep:winit"]
 
 [[bin]]
 name = "hx"
@@ -64,6 +64,7 @@ helix-pane-protocol = { path = "../helix-pane-protocol" }
 anyhow = "1"
 cosmic-text = { version = "0.14", optional = true }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
+tempfile = { workspace = true, optional = true }
 winit = { version = "0.30", optional = true }
 
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "time", "process", "macros", "fs", "parking_lot"] }

@@ -131,6 +131,10 @@ impl WindowApp {
                         lang_loader,
                         workspace_trust,
                     } = *startup;
+                    let choose_directory = args.files.is_empty()
+                        && args.working_directory.is_none()
+                        && !args.load_tutor
+                        && !args.diff;
                     let frontend = FrameFrontend::new(area, mode, &config, move |frame| {
                         let is_pending = latest.lock().unwrap().replace(frame).is_some();
                         if !is_pending {
@@ -146,6 +150,9 @@ impl WindowApp {
                         false,
                     )
                     .context("unable to start Helix")?;
+                    if choose_directory {
+                        app.show_startup_directory_picker();
+                    }
                     app.run(&mut UnboundedReceiverStream::new(rx)).await
                 })
             },

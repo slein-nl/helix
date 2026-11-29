@@ -1372,6 +1372,7 @@ pub enum EditorEvent {
 #[derive(Debug, Clone)]
 pub enum ConfigEvent {
     Refresh,
+    StartupDirectoryChanged,
     Update(Box<Config>),
     ThemeChanged,
 }

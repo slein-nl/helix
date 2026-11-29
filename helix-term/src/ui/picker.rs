@@ -260,6 +260,7 @@ pub struct Picker<T: 'static + Send + Sync, D: 'static> {
 
     callback_fn: PickerCallback<T>,
     default_action: Action,
+    reopenable: bool,
 
     pub truncate_start: bool,
     /// Caches paths to documents
@@ -381,6 +382,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 None
             }),
             default_action: Action::Replace,
+            reopenable: true,
             completion_height: 0,
             widths,
             preview_cache: HashMap::new(),
@@ -446,6 +448,12 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
 
     pub fn with_default_action(mut self, action: Action) -> Self {
         self.default_action = action;
+        self
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn without_reopen(mut self) -> Self {
+        self.reopenable = false;
         self
     }
 
@@ -1080,7 +1088,7 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
             // if the picker is very large don't store it as last_picker to avoid
             // excessive memory consumption
             let callback: compositor::Callback =
-                if picker.matcher.snapshot().item_count() > 1_000_000 {
+                if !picker.reopenable || picker.matcher.snapshot().item_count() > 1_000_000 {
                     Box::new(|compositor: &mut Compositor, _ctx| {
                         // remove the layer
                         compositor.pop();
@@ -1128,6 +1136,9 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                 let callback = self
                     .selection()
                     .and_then(|option| (self.callback_fn)(ctx, option, self.default_action));
+                if !self.reopenable {
+                    return close_fn(self, callback);
+                }
                 return EventResult::Consumed(callback);
             }
             key!(Enter) => {

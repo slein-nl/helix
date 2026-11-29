@@ -59,6 +59,13 @@ an unset background use pure black in the window. Clipboard paste uses the
 configured Helix clipboard provider. The window shortcut is `Ctrl+Shift+V`,
 or `Cmd+V` on macOS.
 
+Opening `hx-gui` without a path shows the **Open folder** picker. Search
+recent folders or select **Browse or type a folder path…** and use Tab to
+complete directory names. Enter opens the file picker in the selected folder.
+Esc leaves you in the editor, and `hx-gui -w .` starts directly in the current
+directory. Recent folders are saved in `gui-recent-directories.json` in the
+Helix data directory, usually `~/.local/share/helix` on Linux.
+
 `Ctrl++` (or `Ctrl+=`), `Ctrl+-`, and `Ctrl` with the scroll wheel change
 the text size in the current window. The change lasts until you close the
 window or reload a different configured font size.

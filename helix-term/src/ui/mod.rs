@@ -11,6 +11,8 @@ pub mod popup;
 pub mod prompt;
 mod select;
 mod spinner;
+#[cfg(feature = "gui")]
+pub(crate) mod startup_directory;
 mod statusline;
 mod text;
 mod text_decorations;

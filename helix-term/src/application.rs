@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::{
     args::Args,
     compositor::{Compositor, Event},
-    config::Config,
+    config::{Config, ConfigLoadError},
     frontend::{terminal::TerminalFrontend, Frontend, FrontendEvent},
     handlers,
     job::Jobs,
@@ -285,6 +285,11 @@ impl<F: Frontend> Application<F> {
         Ok(app)
     }
 
+    #[cfg(feature = "gui")]
+    pub fn show_startup_directory_picker(&mut self) {
+        self.compositor.push(ui::startup_directory::picker());
+    }
+
     async fn render(&mut self) {
         helix_event::start_frame();
         self.editor.needs_redraw = false;
@@ -435,7 +440,16 @@ impl<F: Frontend> Application<F> {
         let old_editor_config = self.editor.config();
 
         match config_event {
-            ConfigEvent::Refresh => self.refresh_config(),
+            ConfigEvent::Refresh => self.refresh_config("Config refreshed"),
+            ConfigEvent::StartupDirectoryChanged => {
+                let dir = helix_stdx::env::current_working_dir();
+                self.refresh_config(format!(
+                    "Current working directory is now {}",
+                    dir.display()
+                ));
+                self.compositor
+                    .push(Box::new(overlaid(ui::file_picker(&self.editor, dir))));
+            }
 
             // Since only the Application can make changes to Editor's config,
             // the Editor must send up a new copy of a modified config so that
@@ -472,10 +486,15 @@ impl<F: Frontend> Application<F> {
         }
     }
 
-    fn refresh_config(&mut self) {
+    fn refresh_config(&mut self, success: impl Into<std::borrow::Cow<'static, str>>) {
         let mut refresh_config = || -> Result<(), Error> {
-            let mut default_config = Config::load_default()
-                .map_err(|err| anyhow::anyhow!("Failed to load config: {}", err))?;
+            let mut default_config = match Config::load_default() {
+                Ok(config) => config,
+                Err(ConfigLoadError::Error(err)) if err.kind() == io::ErrorKind::NotFound => {
+                    Config::default()
+                }
+                Err(err) => return Err(anyhow::anyhow!("Failed to load config: {err}")),
+            };
             self.frontend.prepare_config(&mut default_config.editor);
 
             // Apply any change to editor.workspace_trust before reading local language config.
@@ -517,7 +536,7 @@ impl<F: Frontend> Application<F> {
 
         match refresh_config() {
             Ok(_) => {
-                self.editor.set_status("Config refreshed");
+                self.editor.set_status(success);
             }
             Err(err) => {
                 self.editor.set_error(err.to_string());
@@ -870,7 +889,7 @@ impl<F: Frontend> Application<F> {
             }
             FrontendEvent::Redraw => true,
             FrontendEvent::ReloadConfig => {
-                self.refresh_config();
+                self.refresh_config("Config refreshed");
                 true
             }
             FrontendEvent::CloseRequested => {
