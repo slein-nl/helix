@@ -119,6 +119,11 @@ how the WezTerm flow already works. Embed Helix natively afterwards.
    search with ripgrep, and the same keys and warnings. A refresh takes
    about a second and shows behind the last tree; a search, half a second.
 
+**Next (planned, not started):** drive agents over the Agent Client
+Protocol instead of embedding Claude Code as a terminal program, and give
+each workspace one long-running server with a standard protocol in place of
+the scripts. See [agent-harness.md](agent-harness.md).
+
 ## Workflow scope
 
 A session launches in a shared directory (so the agent sees shared
@@ -294,6 +299,12 @@ Helix panes need `hx-pane` from the Helix workspace beside the executable
 cargo build --release --bin hx-pane   # in the repository root
 Copy-Item ..\target\release\hx-pane.exe .\target\x86_64-pc-windows-msvc\release\
 ```
+
+To install for the current user, `.\helix-workspace\install.ps1` (with
+`-Build` to build everything first) copies `hx-workspace`, `hxw`, `hx-pane`
+and `hx-gui` to `%LOCALAPPDATA%\Programs\Helix Workspace`, puts that folder
+on the user PATH, and adds "Helix Workspace" and "Helix GUI" to the Start
+menu. Run it again after a rebuild; `-Uninstall` removes it all.
 
 The build uses the checksum-verified prebuilt Ghostty static library and
 compiles the GPUI shaders with the SDK. The executable can run from another
