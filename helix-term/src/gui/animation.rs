@@ -49,6 +49,10 @@ impl Animation {
             .panes
             .iter()
             .filter_map(|pane| {
+                // An info box is baked into the frame and must stay put.
+                if old.info_visible || new.info_visible {
+                    return None;
+                }
                 let previous = old.panes.iter().find(|previous| previous.id == pane.id)?;
                 let area = new.visible_area(pane.area);
                 if area.height == 0 || area != old.visible_area(previous.area) {
@@ -94,12 +98,14 @@ impl Animation {
         let cursors = old.cursor.zip(new.cursor).filter(|(old, new)| {
             same_pane && old.kind == new.kind && new.kind != CursorKind::Hidden
         });
-        let Some((old, new)) = cursors else {
+        let Some((old_cursor, new_cursor)) = cursors else {
             self.cursor = None;
             self.last_cursor = None;
             return new_scroll;
         };
-        if old.position != new.position || new_scroll {
+        if new.info_visible {
+            self.cursor = None;
+        } else if old_cursor.position != new_cursor.position || new_scroll {
             self.cursor = self.last_cursor.and_then(|last| {
                 let mut target = self.target(to, grid)?;
                 let offset = self.scroll_offset(to) as f32;
@@ -291,6 +297,7 @@ mod tests {
                 }),
                 panes: vec![pane(0, vec![None; 33])],
                 prompt_top: Some(34),
+                info_visible: false,
             }),
             gui: Default::default(),
         };

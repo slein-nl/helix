@@ -100,7 +100,12 @@ impl EditorView {
                 style: Some(theme.highlight(highlight)),
             }),
             prompt_top,
+            info_visible: Self::info_visible(editor),
         })
+    }
+
+    fn info_visible(editor: &Editor) -> bool {
+        editor.config().auto_info && editor.autoinfo.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1895,9 +1900,7 @@ impl Component for EditorView {
         let focus = cx.editor.tree.focus;
         cx.editor.sync_diff_scroll(focus);
 
-        if config.auto_info && cx.editor.autoinfo.is_some() {
-            self.frame_panes = None;
-        }
+        let info_visible = Self::info_visible(cx.editor);
         let mut panes = self.frame_panes.take();
         for (view, is_focused) in cx.editor.tree.views() {
             let doc = cx.editor.document(view.doc).unwrap();
@@ -1922,7 +1925,8 @@ impl Component for EditorView {
                 area,
                 surface,
                 is_focused,
-                pane.map(|pane| pane.rows.as_mut_slice()),
+                pane.filter(|_| !info_visible)
+                    .map(|pane| pane.rows.as_mut_slice()),
             );
         }
         self.frame_panes = panes;
@@ -2016,7 +2020,7 @@ impl Component for EditorView {
     }
 
     fn cursor(&self, _area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
-        if self.frame_panes.is_some() {
+        if self.frame_panes.is_some() && !Self::info_visible(editor) {
             return editor.cursor();
         }
         match editor.cursor() {

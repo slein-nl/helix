@@ -130,3 +130,52 @@ async fn incremental_search_exposes_document_and_prompt_cursors() -> anyhow::Res
     assert!(app.close().await.is_empty());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_goto_keys_keep_the_document_cursor_in_the_layout() -> anyhow::Result<()> {
+    let file = tempfile::Builder::new().suffix(".txt").tempfile()?;
+    std::fs::write(file.path(), "    a long line for testing goto commands\n")?;
+    let mut args = Args::default();
+    args.files
+        .insert(file.path().into(), vec![Position::new(1, 0)]);
+
+    let latest = RefCell::new(None);
+    let mut config = test_config();
+    config.editor.file_watcher.enable = false;
+    config.editor.auto_info = true;
+    let frontend = FrameFrontend::new(Rect::new(0, 0, 80, 30), None, &config, |frame| {
+        latest.replace(Some(frame));
+    });
+    let mut app = Application::with_frontend(
+        args,
+        config,
+        test_syntax_loader(None),
+        WorkspaceTrust::fully_trusted(),
+        frontend,
+        false,
+    )?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut input = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+
+    let mut columns = Vec::new();
+    for (keys, info_visible) in [("20l", false), ("g", true), ("s", false)] {
+        for key in parse_macro(keys)? {
+            tx.send(Ok(FrontendEvent::Input(Event::Key(key))))?;
+        }
+        assert!(app.event_loop_until_idle(&mut input).await);
+        let latest = latest.borrow();
+        let frame = latest.as_ref().expect("input should publish a frame");
+        let layout = frame.layout.as_ref().expect("document layout during goto");
+        assert_eq!(layout.info_visible, info_visible);
+        let cursor = layout.cursor.expect("document cursor during goto");
+        columns.push(cursor.position.col);
+        if info_visible {
+            assert_eq!(frame.cursor_kind, CursorKind::Hidden);
+        }
+    }
+    assert_eq!(columns[0], columns[1]);
+    assert!(columns[2] < columns[1]);
+
+    assert!(app.close().await.is_empty());
+    Ok(())
+}

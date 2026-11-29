@@ -307,7 +307,7 @@ impl Renderer {
                 .frame
                 .layout
                 .as_ref()
-                .is_none_or(|layout| layout.prompt_top.is_some())
+                .is_none_or(|layout| layout.prompt_top.is_some() || layout.info_visible)
             {
                 self.glyphs.draw_cursor(
                     &scene.frame,
@@ -324,9 +324,12 @@ impl Renderer {
             }
         }
         if let Some(layout) = &scene.frame.layout {
+            // The cursor is already composited behind an info box. Keep its
+            // position as the origin for the next command's animation.
+            let position = self.animation.cursor(&scene.frame, self.grid, now);
             if let (Some(cursor), Some(pos), Some(pane)) = (
-                layout.cursor,
-                self.animation.cursor(&scene.frame, self.grid, now),
+                layout.cursor.filter(|_| !layout.info_visible),
+                position,
                 layout.panes.iter().find(|pane| pane.id == layout.focused),
             ) {
                 canvas.clip = self.grid.pixels(layout.visible_area(pane.area), size);

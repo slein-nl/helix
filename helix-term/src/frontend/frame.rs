@@ -38,6 +38,8 @@ pub struct FrameLayout {
     pub panes: Vec<FramePane>,
     /// First screen row covered by the search prompt and its completions.
     pub prompt_top: Option<u16>,
+    /// A key hint or other info box is painted over the editor cells.
+    pub info_visible: bool,
 }
 
 impl FrameLayout {

@@ -197,7 +197,11 @@ impl Styles {
             mouse: true,
             styles: table,
             rows,
-            layout: frame.layout.as_ref().map(layout),
+            layout: frame
+                .layout
+                .as_ref()
+                .filter(|layout| !layout.info_visible)
+                .map(layout),
         }
     }
 }
