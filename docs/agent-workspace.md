@@ -41,9 +41,9 @@ how the WezTerm flow already works. Embed Helix natively afterwards.
 
    *Status:* splits, zoom, directional focus, parking, the session bar and
    `hxw` work; each terminal renders as its own cached view so output in one
-   pane does not repaint the others. Still open: ids that survive a restart,
-   resizing splits with the mouse or keyboard, and the two-pane latency
-   comparison.
+   pane does not repaint the others. Dividers drag with the mouse and move
+   with Ctrl+Alt+Shift+H/J/K/L. The window saves its arrangement as it
+   changes and restores it on start (see Session restore below).
 3. **Port the work profile.** One tab per agent session. The agent runs in
    the shared root, and each repo it edits gets a Helix + lazygit pair whose
    cwd is that repo, so `<space>f` and `<space>g` stay scoped to it. Pairs
@@ -96,15 +96,28 @@ how the WezTerm flow already works. Embed Helix natively afterwards.
    Workspace panes are a terminal or a Helix pane behind one `PaneView`, so
    stacks, parking, owners and focus apply to both. `hxw spawn --helix --
    <files>` starts one; `ucn-task` uses it for pairs when `hx-pane` sits
-   beside `hx-workspace` (`UCN_HX_NATIVE=0` opts out). Still to port from
-   `hx-gui`: Helix's own font settings and IME composition. Images from the
-   fork's graphics support can travel as image placements.
+   beside `hx-workspace` (`UCN_HX_NATIVE=0` opts out). The editor's `[gui]`
+   `font-family`, `font-size` and `font-feature` apply to its pane, sent
+   whenever they change; ligatures stay off unless a feature turns them on.
+   Still to port from `hx-gui`: IME composition. Images from the fork's
+   graphics support can travel as image placements.
 5. **Native overview.** Replace the Textual overview (`ucn-task overview`),
    which is slow to start and to search, with a native view: repos,
    worktrees, uncommitted changes and the sessions that edited each, with
    the same keys. The data gathering (transcript scanning, TaskApp phases)
    moves behind a cached index the window can query instead of a Python
    process per open.
+   *Status:* the window has a general **panel**: a tree with details, a
+   search box and key hints drawn over the panes, toggled by a binding
+   `{ "panel": { "command": [...] } }`. Its content comes from a provider
+   program that keeps running between openings and speaks JSON lines
+   (`src/panel.rs` documents the messages), so opening, moving and
+   searching never wait for a process to start. The work environment's
+   provider, `ucn-overview` (Rust, in `env/ucn-task/overview`), ports the
+   overview: git state read in parallel, sessions from the transcripts
+   (sharing `ucn-task`'s cache), Uniconta phases over MCP, transcript
+   search with ripgrep, and the same keys and warnings. A refresh takes
+   about a second and shows behind the last tree; a search, half a second.
 
 ## Workflow scope
 
@@ -150,8 +163,11 @@ to the original buffer and cursor position.
 
 `hx-workspace` opens a GPUI window of terminal tabs in the launching
 directory, styled like the Windows Terminal profile used for comparison
-(Cascadia Mono 13pt, Campbell, steady bar cursor). A session bar across the
-top shows one card per tab, most recently prompted first. A child that exits
+(Cascadia Mono 13pt, Campbell, steady bar cursor). The session bar is the
+title bar: one card per tab, most recently prompted first, with the window
+buttons drawn at its right end and the status line under them. Its empty
+space drags the window, and Windows handles the buttons (snap layouts
+included). A child that exits
 with code 0 closes its pane; any other exit leaves the output and status
 visible. The window closes with its last pane.
 
@@ -161,6 +177,7 @@ visible. The window closes with its last pane.
 | Ctrl+Alt+V, Ctrl+Alt+Shift+V | Split the focused pane right or down |
 | Ctrl+Alt+H/J/K/L | Focus the pane in a direction |
 | Ctrl+Alt+Z | Zoom the focused pane |
+| Ctrl+Alt+Shift+H/J/K/L | Move the nearest divider (or drag it) |
 | Ctrl+Alt+X, Ctrl+Shift+W | Close the pane or the tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous card on the bar |
 | Alt+1 to Alt+9 | Go to a card by position (Ctrl+Alt+digit is AltGr) |
@@ -169,6 +186,11 @@ visible. The window closes with its last pane.
 window over a Unix domain socket. Each pane gets `HX_WORKSPACE_SOCKET` and
 `HX_WORKSPACE_PANE`, so commands default to the pane they run in. Outside the
 window, set `HX_WORKSPACE_SOCKET` to `%LOCALAPPDATA%\hx-workspace\gui-<pid>.sock`.
+Requests and responses carry the protocol version (`PROTOCOL` in
+`src/lib.rs`), so an `hxw` from another build says so instead of misreading
+the window; use the one beside the running window. The socket path must fit
+a Unix socket's 107 characters; the window says so in a dialog if it does
+not, as it does for any other startup failure or panic.
 
 ```powershell
 hxw spawn --split right --percent 40 -- hx .   # Helix beside this pane
@@ -196,7 +218,7 @@ per repo beside an agent, each with whatever is split into it. `hxw spawn
 --stack repos --split right --pane 1 -- hx .` creates the stack at the split,
 or adds a member to it (shown only when it takes focus). `hxw stack
 next|previous|show` and the `stack-next` binding switch members natively;
-the status line under the panes lists a tab's stacks with the shown member
+the status line under the window buttons lists a tab's stacks with the shown member
 in brackets. **Owned panes** (`--owner ID`) close with their owner, so an
 agent's parked helpers never outlive it. **Metadata** (`--meta K=V`, `hxw
 meta`) and `--label` let scripts find panes again through `hxw list`, which
@@ -212,12 +234,27 @@ window's socket and the focused pane in its environment, or `{ "pick": … }`
 to show a fuzzy picker. A picker's command prints a JSON array; each item is
 shown by its `label` and chosen with the `run` template, whose `{field}`
 placeholders take the item's fields. `"command": "stack"` and `"tabs"` are
-built-in pickers. `"include"` loads another file first; strings can use
+built-in pickers. `{ "panel": { "command": [argv] } }` toggles a panel over
+the panes filled by that provider (Esc clears its search, then closes it;
+arrows move and fold, Enter opens, other keys go to the provider).
+`"include"` loads another file first; strings can use
 `{config_dir}` and `{env:NAME}`. See `src/config.rs` for an example.
 
 With no arguments and no configured tab program it starts Windows
 PowerShell on Windows or the user's shell on Unix. Pass an executable
 followed by its arguments to launch another program in the first tab.
+
+**Session restore.** The window saves its arrangement half a second after
+each change, to `%LOCALAPPDATA%\hx-workspace\session.json` (or
+`$HX_WORKSPACE_SESSION`), and restores it when started without a program:
+tabs, splits and their ratios, stacks, parked panes, owners, metadata,
+labels and session cards. Each pane starts again from what started it, or
+from what `hxw restore-as -- PROGRAM ARGS...` registered for it; panes whose
+program ended are left out. `--fresh` skips restoring once, `"restore":
+false` in the config turns it off, and a window started with a program
+neither restores nor saves. The work profile's hook registers `claude
+--resume <session>` for each agent pane, so agents come back resumed with
+their Helix pairs.
 
 The work profile (`env/home/hx-workspace/config.json` in the work
 environment) binds the WezTerm keys listed under Workflow scope to `ucn-task`

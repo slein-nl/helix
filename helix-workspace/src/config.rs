@@ -27,6 +27,9 @@
 //! `label` field (or the field `"label"` names) and chosen with `run`,
 //! whose `{field}` placeholders take the item's fields; an item may carry
 //! its own `run` array instead. Built-in pickers are `"stack"` and `"tabs"`.
+//!
+//! `{ "panel": { "command": [...] } }` toggles a panel over the panes whose
+//! tree comes from that program (see `panel.rs` for what it speaks).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -39,6 +42,8 @@ pub enum KeyAction {
     Builtin(Builtin),
     Run(Vec<String>),
     Pick(Pick),
+    /// Toggle the panel this provider program fills.
+    Panel(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +78,11 @@ pub enum Builtin {
     Tab(usize),
     StackNext,
     StackPrevious,
+    /// Move the nearest divider of that orientation around the focused pane.
+    ResizeLeft,
+    ResizeRight,
+    ResizeUp,
+    ResizeDown,
 }
 
 impl Builtin {
@@ -92,6 +102,10 @@ impl Builtin {
             "previous-tab" => Self::PreviousTab,
             "stack-next" => Self::StackNext,
             "stack-previous" => Self::StackPrevious,
+            "resize-left" => Self::ResizeLeft,
+            "resize-right" => Self::ResizeRight,
+            "resize-up" => Self::ResizeUp,
+            "resize-down" => Self::ResizeDown,
             other => {
                 let n: usize = other.strip_prefix("tab-")?.parse().ok()?;
                 (1..=9).contains(&n).then_some(Self::Tab(n - 1))?
@@ -118,6 +132,8 @@ pub struct Config {
     pub keys: Vec<(Keystroke, KeyAction)>,
     /// Where commands from bindings run.
     pub dir: Option<PathBuf>,
+    /// Restore the last session on start (`"restore": false` turns it off).
+    pub restore: bool,
     /// Problems found while loading, shown on the bar.
     pub errors: Vec<String>,
 }
@@ -148,6 +164,10 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("alt-9", "tab-9"),
     ("ctrl-alt-q", "stack-next"),
     ("ctrl-alt-shift-q", "stack-previous"),
+    ("ctrl-alt-shift-h", "resize-left"),
+    ("ctrl-alt-shift-l", "resize-right"),
+    ("ctrl-alt-shift-k", "resize-up"),
+    ("ctrl-alt-shift-j", "resize-down"),
 ];
 
 pub fn default_path() -> Option<PathBuf> {
@@ -178,6 +198,7 @@ pub fn load(path: Option<&Path>) -> Config {
 
     let mut config = Config {
         dir,
+        restore: raw.get("restore").and_then(Value::as_bool).unwrap_or(true),
         ..Config::default()
     };
     if let Some(shell) = raw.get("shell") {
@@ -337,6 +358,13 @@ fn action(value: &Value) -> Result<KeyAction, String> {
                 }
                 return Ok(KeyAction::Run(argv));
             }
+            if let Some(panel) = map.get("panel") {
+                let argv = panel.get("command").map(strings).unwrap_or_default();
+                if argv.is_empty() {
+                    return Err("panel needs a command".into());
+                }
+                return Ok(KeyAction::Panel(argv));
+            }
             if let Some(pick) = map.get("pick") {
                 let source = match pick.get("command") {
                     Some(Value::String(s)) if s == "stack" => PickSource::Stack,
@@ -365,7 +393,7 @@ fn action(value: &Value) -> Result<KeyAction, String> {
                     run: pick.get("run").map(strings).unwrap_or_default(),
                 }));
             }
-            Err("expected run or pick".into())
+            Err("expected run, pick or panel".into())
         }
         _ => Err("expected an action name or an object".into()),
     }
@@ -426,7 +454,8 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("config.json"),
-            r#"{ "include": "base.json", "keys": { "ctrl-alt-z": null, "ctrl-alt-e": { "pick": { "command": "stack" } } } }"#,
+            r#"{ "include": "base.json", "keys": { "ctrl-alt-z": null, "ctrl-alt-e": { "pick": { "command": "stack" } },
+                "ctrl-alt-o": { "panel": { "command": ["overview.exe"] } } } }"#,
         )
         .unwrap();
         let config = load(Some(&dir.join("config.json")));
@@ -443,6 +472,7 @@ mod tests {
         assert_eq!(find("ctrl-alt-z"), None);
         assert_eq!(find("ctrl-alt-q"), Some(KeyAction::Builtin(Builtin::StackNext)));
         assert!(matches!(find("ctrl-alt-e"), Some(KeyAction::Pick(p)) if p.source == PickSource::Stack));
+        assert_eq!(find("ctrl-alt-o"), Some(KeyAction::Panel(vec!["overview.exe".into()])));
         assert!(
             matches!(find("ctrl-alt-g"), Some(KeyAction::Run(argv)) if argv[0].ends_with("g.cmd"))
         );

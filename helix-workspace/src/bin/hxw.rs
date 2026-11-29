@@ -29,6 +29,8 @@ Panes default to $HX_WORKSPACE_PANE, the pane the command runs in.
   attention [--pane ID] [--off]
   stack next|previous|show [--pane ID] [--name NAME]
   meta [--pane ID] [--label L] [K=V]...     an empty V removes K
+  restore-as [--pane ID] [-- PROGRAM ARGS...]   what the pane runs when the
+                                       window restores its session; none forgets it
 
 DIR is left, right, up or down. The new pane takes that side.
 Spawn without a placement splits right of the pane, or opens a tab outside one.
@@ -148,7 +150,11 @@ fn run() -> Result<ExitCode, String> {
         format!("no window: run inside hx-workspace or set {SOCKET_ENV} or --socket")
     })?;
     let response = call(&socket, &request)
-        .map_err(|e| format!("could not reach {}: {e}", socket.display()))?;
+        .map_err(|e| match e.kind() {
+            // A version mismatch, already explained.
+            std::io::ErrorKind::Other => e.to_string(),
+            _ => format!("could not reach {}: {e}", socket.display()),
+        })?;
     if let Some(error) = &response.error {
         eprintln!("hxw: {error}");
         return Ok(ExitCode::FAILURE);
@@ -378,6 +384,24 @@ fn parse(command: &str, args: &mut Args, own: Option<PaneId>) -> Result<Request,
                 pane: need(pane)?,
                 name,
                 op,
+            }
+        }
+        "restore-as" => {
+            let mut pane = own;
+            let mut argv = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--pane" => pane = Some(pane_id(&args.value("--pane")?)?),
+                    "--" => {
+                        argv = args.rest();
+                        break;
+                    }
+                    other => return Err(format!("unknown option: {other} (put the program after --)")),
+                }
+            }
+            Request::RestoreAs {
+                pane: need(pane)?,
+                argv,
             }
         }
         "meta" => {

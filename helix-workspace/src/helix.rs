@@ -34,6 +34,7 @@ pub struct HelixLaunch {
 
 enum FromEditor {
     Frame(proto::Frame),
+    Font(proto::Font),
     Exited(Option<i32>, String),
 }
 
@@ -50,6 +51,8 @@ pub struct HelixPane {
     outgoing: Option<proto::Frame>,
     animation: Animation,
     look: Look,
+    /// The window's appearance, which the editor's `[gui]` font refines.
+    appearance: TerminalAppearance,
     /// The grid last sent to the editor.
     grid: (u16, u16),
     /// Where the grid was painted, for placing the mouse.
@@ -108,18 +111,26 @@ impl HelixPane {
                 (tx, None, None, TerminalStatus::Failed(e))
             }
         };
-        let _frames = cx.spawn(async move |this, cx| {
+        let _frames = cx.spawn_in(window, async move |this, cx| {
             let Some(frames) = frames else { return };
-            while let Ok(message) = frames.recv().await {
-                // Several frames may be waiting: only the newest is drawn.
-                let mut latest = message;
+            while let Ok(first) = frames.recv().await {
+                // Several frames may be waiting: only the newest is drawn,
+                // but every font change and the exit are kept.
+                let mut batch = vec![first];
                 while let Ok(next) = frames.try_recv() {
-                    if matches!(latest, FromEditor::Exited(..)) {
-                        break;
+                    if matches!(next, FromEditor::Frame(_))
+                        && matches!(batch.last(), Some(FromEditor::Frame(_)))
+                    {
+                        batch.pop();
                     }
-                    latest = next;
+                    batch.push(next);
                 }
-                if this.update(cx, |this, cx| this.receive(latest, cx)).is_err() {
+                let applied = this.update_in(cx, |this, window, cx| {
+                    for message in batch {
+                        this.receive(message, window, cx);
+                    }
+                });
+                if applied.is_err() {
                     break;
                 }
             }
@@ -145,6 +156,7 @@ impl HelixPane {
             outgoing: None,
             animation: Animation::default(),
             look,
+            appearance: appearance.clone(),
             grid: (0, 0),
             origin: Point::default(),
             held: None,
@@ -154,8 +166,9 @@ impl HelixPane {
         }
     }
 
-    fn receive(&mut self, message: FromEditor, cx: &mut Context<Self>) {
+    fn receive(&mut self, message: FromEditor, window: &mut Window, cx: &mut Context<Self>) {
         match message {
+            FromEditor::Font(font) => self.apply_font(&font, window, cx),
             FromEditor::Frame(frame) => {
                 if matches!(self.status, TerminalStatus::Starting) {
                     self.status = TerminalStatus::Live;
@@ -180,6 +193,43 @@ impl HelixPane {
                 cx.emit(TerminalEvent::Exited(ExitStatus::new(code, None::<String>)));
             }
         }
+        cx.notify();
+    }
+
+    /// Use the editor's `[gui]` font over the window's, and measure the
+    /// cells again; the next paint sends the editor its new grid.
+    fn apply_font(&mut self, font: &proto::Font, window: &mut Window, cx: &mut Context<Self>) {
+        let mut appearance = self.appearance.clone();
+        if let Some(family) = font.family.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+            appearance = appearance.with_font_family(family.to_owned());
+        }
+        if let Some(points) = font.size {
+            appearance = appearance.with_font_size(px(points * 96. / 72.));
+        }
+        let (cell, padding) = appearance.measure(window, cx);
+        let mut gpui_font = gpui_kit::font(
+            appearance
+                .font_family()
+                .cloned()
+                .unwrap_or_else(|| "Cascadia Mono".into()),
+        );
+        // Ligatures off unless the config turns them on: they would pull
+        // glyphs off their cells.
+        let mut features: Vec<(String, u32)> = vec![("calt".into(), 0)];
+        for (tag, value) in &font.features {
+            let tag = String::from_utf8_lossy(tag).into_owned();
+            features.retain(|(t, _)| *t != tag);
+            features.push((tag, *value));
+        }
+        gpui_font.features = FontFeatures(Arc::new(features));
+        self.look = Look {
+            font: gpui_font,
+            font_size: appearance.font_size().unwrap_or(self.look.font_size),
+            cell,
+            padding,
+            colors: self.look.colors.clone(),
+        };
+        self.animation.stop();
         cx.notify();
     }
 
@@ -559,8 +609,12 @@ fn start(launch: &HelixLaunch) -> Result<Started, String> {
         .name("helix-frames".into())
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
-            while let Ok(Some(proto::Output::Frame(frame))) = proto::read_output(&mut reader) {
-                if frames.send_blocking(FromEditor::Frame(frame)).is_err() {
+            while let Ok(Some(output)) = proto::read_output(&mut reader) {
+                let message = match output {
+                    proto::Output::Frame(frame) => FromEditor::Frame(frame),
+                    proto::Output::Font(font) => FromEditor::Font(font),
+                };
+                if frames.send_blocking(message).is_err() {
                     return;
                 }
             }

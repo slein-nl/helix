@@ -1,8 +1,9 @@
 //! A tab's panes as a tree of splits and stacks.
 
 use hx_workspace::{Direction, PaneId};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
     /// Side by side.
     Row,
@@ -10,7 +11,7 @@ pub enum Axis {
     Column,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Node {
     Leaf(PaneId),
     Split {
@@ -364,6 +365,103 @@ impl Node {
         false
     }
 
+    /// The split at `path`: from the root, `false` takes a split's first
+    /// child and `true` its second; stacks are passed through to their shown
+    /// member without a step, as the screen shows them.
+    pub fn split_at_mut(&mut self, path: &[bool]) -> Option<&mut Node> {
+        if path.is_empty() && matches!(self, Node::Split { .. }) {
+            return Some(self);
+        }
+        match self {
+            Node::Stack {
+                members, current, ..
+            } => members.get_mut(*current)?.split_at_mut(path),
+            Node::Split { first, second, .. } => match path.split_first()? {
+                (false, rest) => first.split_at_mut(rest),
+                (true, rest) => second.split_at_mut(rest),
+            },
+            Node::Leaf(_) => None,
+        }
+    }
+
+    /// Set a split's first-child share, kept between 5% and 95%.
+    pub fn set_ratio(&mut self, value: f32) {
+        if let Node::Split { ratio, .. } = self {
+            *ratio = value.clamp(0.05, 0.95);
+        }
+    }
+
+    /// Move the divider of the innermost `axis` split around `pane` by
+    /// `delta` of the split's size (positive: right or down).
+    pub fn move_divider(&mut self, pane: PaneId, axis: Axis, delta: f32) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Stack { members, .. } => members.iter_mut().any(|m| m.move_divider(pane, axis, delta)),
+            Node::Split {
+                axis: own,
+                ratio,
+                first,
+                second,
+            } => {
+                if !first.contains(pane) && !second.contains(pane) {
+                    return false;
+                }
+                if first.move_divider(pane, axis, delta) || second.move_divider(pane, axis, delta) {
+                    return true;
+                }
+                if *own != axis {
+                    return false;
+                }
+                *ratio = (*ratio + delta).clamp(0.05, 0.95);
+                true
+            }
+        }
+    }
+
+    /// The tree with each pane's id mapped; panes `map` has no id for are
+    /// left out. `None` when none is left.
+    pub fn remap(&self, map: &impl Fn(PaneId) -> Option<PaneId>) -> Option<Node> {
+        match self {
+            Node::Leaf(id) => map(*id).map(Node::Leaf),
+            Node::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.remap(map), second.remap(map)) {
+                (Some(first), Some(second)) => Some(Node::Split {
+                    axis: *axis,
+                    ratio: *ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+            Node::Stack {
+                name,
+                members,
+                current,
+            } => {
+                let mut kept = Vec::new();
+                let mut shown = 0;
+                for (index, member) in members.iter().enumerate() {
+                    if let Some(member) = member.remap(map) {
+                        if index <= *current {
+                            shown = kept.len();
+                        }
+                        kept.push(member);
+                    }
+                }
+                (!kept.is_empty()).then(|| Node::Stack {
+                    name: name.clone(),
+                    members: kept,
+                    current: shown,
+                })
+            }
+        }
+    }
+
     /// Show every stack member on the way to `pane`, so it is on screen.
     pub fn reveal(&mut self, pane: PaneId) {
         match self {
@@ -445,5 +543,27 @@ mod tests {
         assert_eq!(tree.stacks(), vec![("repos".into(), vec![vec![3, 4]], 0)]);
         tree = tree.without(3).unwrap().without(4).unwrap();
         assert_eq!(tree, Node::Leaf(1));
+    }
+
+    #[test]
+    fn dividers_move_by_path_and_by_pane() {
+        // 1 left; 2 over 3 on the right.
+        let mut tree = Node::Leaf(1);
+        tree.split(1, 2, Direction::Right, 0.5);
+        tree.split(2, 3, Direction::Down, 0.5);
+        let ratio = |tree: &mut Node, path: &[bool]| match tree.split_at_mut(path) {
+            Some(Node::Split { ratio, .. }) => *ratio,
+            _ => panic!("no split at {path:?}"),
+        };
+        // From pane 3, a vertical move takes the inner split, a horizontal
+        // one the outer split.
+        assert!(tree.move_divider(3, Axis::Column, -0.1));
+        assert!((ratio(&mut tree, &[true]) - 0.4).abs() < 1e-6);
+        assert!(tree.move_divider(3, Axis::Row, 0.2));
+        assert!((ratio(&mut tree, &[]) - 0.7).abs() < 1e-6);
+        // Pane 1 has no vertical divider.
+        assert!(!tree.move_divider(1, Axis::Column, 0.1));
+        tree.split_at_mut(&[]).unwrap().set_ratio(2.0);
+        assert!((ratio(&mut tree, &[]) - 0.95).abs() < 1e-6);
     }
 }

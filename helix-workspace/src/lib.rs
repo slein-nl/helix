@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 pub const SOCKET_ENV: &str = "HX_WORKSPACE_SOCKET";
 pub const PANE_ENV: &str = "HX_WORKSPACE_PANE";
 
+/// The protocol's version, sent with every request and response as `"v"`.
+/// Bump it whenever a request or response changes shape, so an `hxw` and a
+/// window from different builds say so instead of misreading each other.
+pub const PROTOCOL: u32 = 1;
+
 pub type PaneId = u64;
 
 /// Where a new or shown pane goes relative to an existing one. The new
@@ -111,6 +116,10 @@ pub enum Request {
     },
     /// The pane's visible text, as of its last frame.
     GetText { pane: PaneId },
+    /// What to run for `pane` when the window restores its session, in
+    /// place of what started it; empty forgets it. For an agent, its resume
+    /// command.
+    RestoreAs { pane: PaneId, argv: Vec<String> },
     /// Set fields on a pane; an empty value removes the field.
     Meta {
         pane: PaneId,
@@ -130,6 +139,9 @@ pub enum StackOp {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Response {
+    /// The window's [`PROTOCOL`]; missing from windows that predate it.
+    #[serde(default, rename = "v")]
+    pub version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,10 +244,13 @@ pub use uds_windows::{UnixListener, UnixStream};
 #[cfg(unix)]
 pub use std::os::unix::net::{UnixListener, UnixStream};
 
-/// Send one request and wait for its response.
+/// Send one request and wait for its response. A window speaking another
+/// version of the protocol is an error, as is one that predates versions.
 pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
     let mut stream = UnixStream::connect(socket)?;
-    let mut line = serde_json::to_string(request)?;
+    let mut message = serde_json::to_value(request)?;
+    message["v"] = PROTOCOL.into();
+    let mut line = message.to_string();
     line.push('\n');
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
@@ -247,8 +262,27 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
             "the workspace closed the connection",
         ));
     }
-    Ok(serde_json::from_str(&reply)?)
+    let response: Response = serde_json::from_str(&reply)?;
+    if response.version != PROTOCOL {
+        return Err(io::Error::other(format!(
+            "hxw speaks protocol version {PROTOCOL} and the window {}: use the \
+             hxw.exe next to the running hx-workspace.exe, or restart the window",
+            version_name(response.version)
+        )));
+    }
+    Ok(response)
 }
+
+fn version_name(version: u32) -> String {
+    match version {
+        0 => "an older version".into(),
+        v => format!("version {v}"),
+    }
+}
+
+/// Longest socket path AF_UNIX takes (`sun_path` is 108 bytes, with the
+/// terminating NUL).
+const SOCKET_PATH_MAX: usize = 107;
 
 /// Listen on `socket` and hand each request to `handle`, which runs on the
 /// connection's thread and blocks until the window answers.
@@ -256,6 +290,15 @@ pub fn serve(
     socket: &Path,
     handle: impl Fn(Request) -> Response + Clone + Send + 'static,
 ) -> io::Result<()> {
+    let length = socket.as_os_str().len();
+    if length > SOCKET_PATH_MAX {
+        return Err(io::Error::other(format!(
+            "the control socket path {} is {length} characters, more than the \
+             {SOCKET_PATH_MAX} a Unix socket allows; point LOCALAPPDATA \
+             (XDG_RUNTIME_DIR elsewhere) at a shorter folder",
+            socket.display()
+        )));
+    }
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -283,14 +326,64 @@ fn connection(stream: UnixStream, handle: impl Fn(Request) -> Response) -> io::R
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => handle(request),
-            Err(error) => Response::error(format!("bad request: {error}")),
-        };
+        let mut response = answer(&line, &handle);
+        response.version = PROTOCOL;
         let mut out = serde_json::to_string(&response)?;
         out.push('\n');
         writer.write_all(out.as_bytes())?;
         writer.flush()?;
     }
     Ok(())
+}
+
+fn answer(line: &str, handle: &impl Fn(Request) -> Response) -> Response {
+    let mut message: serde_json::Value = match serde_json::from_str(line) {
+        Ok(message) => message,
+        Err(error) => return Response::error(format!("bad request: {error}")),
+    };
+    let version = message
+        .as_object_mut()
+        .and_then(|fields| fields.remove("v"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    if version != PROTOCOL {
+        return Response::error(format!(
+            "this window speaks protocol version {PROTOCOL} and hxw {}: use the \
+             hxw.exe next to the running hx-workspace.exe",
+            version_name(version)
+        ));
+    }
+    match serde_json::from_value::<Request>(message) {
+        Ok(request) => handle(request),
+        Err(error) => Response::error(format!("bad request: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn echo(request: Request) -> Response {
+        match request {
+            Request::Focus { pane } => Response::pane(pane),
+            _ => Response::ok(),
+        }
+    }
+
+    #[test]
+    fn versions_must_match() {
+        let ok = answer(r#"{"cmd":"focus","pane":3,"v":1}"#, &echo);
+        assert_eq!(ok.pane, Some(3));
+        let old = answer(r#"{"cmd":"focus","pane":3}"#, &echo);
+        assert!(old.error.unwrap().contains("an older version"));
+        let newer = answer(r#"{"cmd":"focus","pane":3,"v":99}"#, &echo);
+        assert!(newer.error.unwrap().contains("version 99"));
+    }
+
+    #[test]
+    fn long_socket_paths_are_refused() {
+        let long = std::env::temp_dir().join("x".repeat(120)).join("gui.sock");
+        let error = serve(&long, echo).unwrap_err();
+        assert!(error.to_string().contains("shorter folder"));
+    }
 }

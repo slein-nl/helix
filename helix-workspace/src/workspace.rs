@@ -1,8 +1,10 @@
 //! Tabs of split and stacked terminal panes, parked panes, the session
 //! bar, pickers, key bindings and the control requests that drive them.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_cn::terminal::{
     Engine, EngineOptions, FrameHandle, FrameSink, FrameSource, LocalPty, LocalTerminalOptions,
@@ -19,6 +21,8 @@ use serde_json::Value;
 
 use crate::config::{Builtin, Config, KeyAction, Pick, PickSource, fill};
 use crate::helix::{HelixLaunch, HelixPane};
+use crate::panel::{Panel, PanelEvent};
+use crate::session::{Saved, SavedPane, SavedTab};
 use crate::layout::{Axis, Node};
 
 pub type Ask = (Request, async_channel::Sender<Response>);
@@ -115,6 +119,9 @@ impl PaneView {
 
 struct Pane {
     view: PaneView,
+    launch: Launch,
+    /// What to run instead of `launch` when restoring.
+    restore: Option<Vec<String>>,
     /// What scripts said about the program in this pane. It belongs to the
     /// pane, not its tab, so it survives parking and moving the pane.
     session: Session,
@@ -179,17 +186,40 @@ pub struct Workspace {
     settings: Config,
     terminal_config: TerminalConfig,
     picker: Option<Picker>,
+    /// Panels by provider command; they keep running while closed.
+    panels: HashMap<Vec<String>, (Entity<Panel>, Subscription)>,
+    /// The panel shown over the panes.
+    panel: Option<Entity<Panel>>,
     /// Focus the active pane at the next render, once a picker has gone.
     refocus: bool,
     /// A problem to show on the status line until the next one.
     notice: Option<String>,
+    /// Where each split of the active tab was laid out, by its path from
+    /// the root, for turning a divider drag into a ratio.
+    split_bounds: Rc<RefCell<HashMap<Vec<bool>, Bounds<Pixels>>>>,
+    /// The divider being dragged: its tab and its split's path.
+    drag: Option<(u64, Vec<bool>, Axis)>,
+    session: Option<PathBuf>,
+    /// The pending save, which a newer change replaces.
+    saving: Option<Task<()>>,
     _requests: Task<()>,
 }
 
-/// What the first tab runs.
+/// What the first tab runs, unless a saved session is restored.
 pub struct Startup {
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
+    pub restore: Option<Saved>,
+    /// Where to save the session as it changes; `None` saves nothing.
+    pub session: Option<PathBuf>,
+}
+
+/// How a pane was started, to start it again on restore.
+#[derive(Clone)]
+struct Launch {
+    argv: Vec<String>,
+    cwd: PathBuf,
+    helix: bool,
 }
 
 impl Workspace {
@@ -226,14 +256,156 @@ impl Workspace {
             settings,
             terminal_config,
             picker: None,
+            panels: HashMap::new(),
+            panel: None,
             refocus: false,
             notice,
+            split_bounds: Rc::default(),
+            drag: None,
+            session: startup.session,
+            saving: None,
             _requests,
         };
-        let pane = this.spawn(startup.cwd, startup.argv, window, cx);
-        this.add_tab(pane);
+        let restored = startup
+            .restore
+            .is_some_and(|saved| this.restore(saved, window, cx));
+        if !restored {
+            let pane = this.spawn(startup.cwd, startup.argv, window, cx);
+            this.add_tab(pane);
+        }
         this.changed(true, window, cx);
         this
+    }
+
+    // ---------- session ----------
+
+    /// Start the saved panes again and rebuild their tabs. False when
+    /// nothing could be restored.
+    fn restore(&mut self, saved: Saved, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut ids = HashMap::new();
+        // Prompt and tab order come back as the same order of new clock values.
+        let mut order: Vec<u64> = saved
+            .panes
+            .iter()
+            .map(|p| p.prompted)
+            .chain(saved.tabs.iter().map(|t| t.created))
+            .filter(|&v| v != 0)
+            .collect();
+        order.sort_unstable();
+        order.dedup();
+        let base = self.clock;
+        let tick = |v: u64| match v {
+            0 => 0,
+            v => base + 1 + order.binary_search(&v).unwrap_or(0) as u64,
+        };
+        for p in &saved.panes {
+            let cwd = p.cwd.clone().filter(|dir| dir.is_dir());
+            let id = if p.helix {
+                self.spawn_helix(cwd, p.argv.clone(), window, cx)
+            } else {
+                self.spawn(cwd, p.argv.clone(), window, cx)
+            };
+            ids.insert(p.id, id);
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.label = p.label.clone();
+            pane.meta = p.meta.clone();
+            pane.session.title = p.title.clone();
+            pane.session.repo = p.repo.clone();
+            pane.session.summary = p.summary.clone();
+            pane.session.prompted = tick(p.prompted);
+        }
+        for p in &saved.panes {
+            let owner = p.owner.and_then(|o| ids.get(&o).copied());
+            self.panes.get_mut(&ids[&p.id]).unwrap().owner = owner;
+        }
+        self.clock = base + order.len() as u64 + 1;
+        let map = |old: PaneId| ids.get(&old).copied();
+        for (index, saved_tab) in saved.tabs.iter().enumerate() {
+            let Some(root) = saved_tab.root.remap(&map) else {
+                continue;
+            };
+            let id = self.next_tab;
+            self.next_tab += 1;
+            let visible = root.visible_panes();
+            let focused = map(saved_tab.focused)
+                .filter(|f| visible.contains(f))
+                .unwrap_or(visible[0]);
+            self.tabs.push(Tab {
+                id,
+                root,
+                focused,
+                zoomed: saved_tab.zoomed.and_then(map),
+                attention: false,
+                created: tick(saved_tab.created).max(1),
+            });
+            if saved.active == Some(index) {
+                self.active = Some(id);
+            }
+        }
+        !self.tabs.is_empty()
+    }
+
+    fn snapshot(&self, cx: &App) -> Saved {
+        // Panes whose program ended are not started again.
+        let ended = |p: &Pane| {
+            matches!(
+                p.view.status(cx),
+                TerminalStatus::Exited(_) | TerminalStatus::Failed(_)
+            )
+        };
+        let panes = self
+            .panes
+            .iter()
+            .filter(|(_, p)| !ended(p))
+            .map(|(&id, p)| SavedPane {
+                id,
+                argv: p.restore.clone().unwrap_or_else(|| p.launch.argv.clone()),
+                cwd: Some(p.launch.cwd.clone()),
+                helix: p.launch.helix,
+                owner: p.owner,
+                label: p.label.clone(),
+                meta: p.meta.clone(),
+                title: p.session.title.clone(),
+                repo: p.session.repo.clone(),
+                summary: p.session.summary.clone(),
+                prompted: p.session.prompted,
+            })
+            .collect();
+        let tabs: Vec<SavedTab> = self
+            .tabs
+            .iter()
+            .map(|t| SavedTab {
+                root: t.root.clone(),
+                focused: t.focused,
+                zoomed: t.zoomed,
+                created: t.created,
+            })
+            .collect();
+        Saved {
+            panes,
+            active: self.active_index(),
+            tabs,
+            ..Saved::default()
+        }
+    }
+
+    /// Save the arrangement shortly, once a burst of changes settles.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.session.clone() else {
+            return;
+        };
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let Ok(saved) = this.update(cx, |this, cx| this.snapshot(cx)) else {
+                return;
+            };
+            cx.background_executor()
+                .spawn(async move { crate::session::store(&path, saved) })
+                .await
+                .ok();
+        }));
     }
 
     fn tick(&mut self) -> u64 {
@@ -253,7 +425,7 @@ impl Workspace {
 
         let cwd = cwd.unwrap_or_else(|| self.launch_dir.clone());
         let mut options = LocalTerminalOptions::default()
-            .with_cwd(WorkingDirectory::Path(cwd))
+            .with_cwd(WorkingDirectory::Path(cwd.clone()))
             .with_abnormal_exit_runtime(std::time::Duration::ZERO)
             .with_env(SOCKET_ENV, self.socket.to_string_lossy().into_owned())
             .with_env(PANE_ENV, id.to_string());
@@ -271,13 +443,18 @@ impl Workspace {
                 .with_shell_integration(ShellIntegration::None)
                 .with_login(false);
         }
+        let launch = Launch {
+            argv,
+            cwd,
+            helix: false,
+        };
 
         let config = self.terminal_config.clone();
         let engine = Engine::new(LocalPty::new(options), EngineOptions::default())
             .with_abnormal_exit_runtime(std::time::Duration::ZERO);
         let source = DefaultCursor(engine, CursorShape::Bar);
         let terminal = cx.new(|cx| TerminalState::new(source, config, window, cx));
-        self.add_pane(id, PaneView::Terminal(terminal), window, cx);
+        self.add_pane(id, PaneView::Terminal(terminal), launch, window, cx);
         id
     }
 
@@ -297,7 +474,7 @@ impl Workspace {
             Some((program, rest)) => (PathBuf::from(program), rest.to_vec()),
             None => (default_hx_pane(), Vec::new()),
         };
-        leading.extend(args);
+        leading.extend(args.iter().cloned());
         let mut env = BTreeMap::from([
             (SOCKET_ENV.to_owned(), self.socket.to_string_lossy().into_owned()),
             (PANE_ENV.to_owned(), id.to_string()),
@@ -309,6 +486,11 @@ impl Workspace {
             "hx {}",
             cwd.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
         );
+        let record = Launch {
+            argv: args,
+            cwd: cwd.clone(),
+            helix: true,
+        };
         let launch = HelixLaunch {
             program,
             args: leading,
@@ -319,7 +501,7 @@ impl Workspace {
         let appearance = self.terminal_config.appearance().clone();
         let colors = self.terminal_config.colors().clone();
         let helix = cx.new(|cx| HelixPane::new(launch, &appearance, colors, window, cx));
-        self.add_pane(id, PaneView::Helix(helix), window, cx);
+        self.add_pane(id, PaneView::Helix(helix), record, window, cx);
         id
     }
 
@@ -327,6 +509,7 @@ impl Workspace {
         &mut self,
         id: PaneId,
         view: PaneView,
+        launch: Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -341,6 +524,8 @@ impl Workspace {
             id,
             Pane {
                 view,
+                launch,
+                restore: None,
                 session: Session::default(),
                 owner: None,
                 label: String::new(),
@@ -506,13 +691,14 @@ impl Workspace {
             let visible = shown.contains(id);
             pane.view.set_visible(visible, cx);
         }
-        if focus
-            && self.picker.is_none()
-            && let Some(pane) = self.panes.get(&focused)
-        {
+        if focus && (self.picker.is_some() || self.panel.is_some()) {
+            // Not from under a picker or panel: the pane gets focus once it closes.
+            self.refocus = true;
+        } else if focus && let Some(pane) = self.panes.get(&focused) {
             pane.view.focus(window, cx);
         }
         window.set_window_title(&format!("{title} - Helix Workspace"));
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -581,10 +767,46 @@ impl Workspace {
             KeyAction::Builtin(builtin) => self.builtin(builtin, window, cx),
             KeyAction::Run(argv) => self.run(argv),
             KeyAction::Pick(pick) => self.open_picker(pick, window, cx),
+            KeyAction::Panel(argv) => self.toggle_panel(argv, window, cx),
+        }
+    }
+
+    /// Show the panel of this provider, or close it if it is the one shown.
+    fn toggle_panel(&mut self, argv: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = match self.panels.get(&argv) {
+            Some((panel, _)) => panel.clone(),
+            None => {
+                let (program, args) = argv.split_first().expect("checked when loading");
+                let mut command = self.command(program, args);
+                // It outlives the pane that was focused when it started.
+                command.env_remove(PANE_ENV);
+                let panel = cx.new(|cx| Panel::new(command, window, cx));
+                let events = cx.subscribe_in(&panel, window, |this, _, event, _, cx| match event {
+                    PanelEvent::Close => this.close_panel(cx),
+                });
+                self.panels.insert(argv, (panel.clone(), events));
+                panel
+            }
+        };
+        if self.panel.as_ref() == Some(&panel) {
+            self.close_panel(cx);
+            return;
+        }
+        self.panel = Some(panel.clone());
+        panel.update(cx, |panel, cx| panel.open(window, cx));
+        cx.notify();
+    }
+
+    fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel.take().is_some() {
+            self.refocus = true;
+            cx.notify();
         }
     }
 
     fn builtin(&mut self, builtin: Builtin, window: &mut Window, cx: &mut Context<Self>) {
+        // Built-ins act on the panes, so a panel over them gives way.
+        self.close_panel(cx);
         match builtin {
             Builtin::NewTab => self.new_tab(window, cx),
             Builtin::SplitRight => self.split_focused(Direction::Right, window, cx),
@@ -633,6 +855,45 @@ impl Workspace {
                     let _ = self.stack(pane, None, op, step, window, cx);
                 }
             }
+            Builtin::ResizeLeft | Builtin::ResizeRight | Builtin::ResizeUp | Builtin::ResizeDown => {
+                let (axis, delta) = match builtin {
+                    Builtin::ResizeLeft => (Axis::Row, -RESIZE_STEP),
+                    Builtin::ResizeRight => (Axis::Row, RESIZE_STEP),
+                    Builtin::ResizeUp => (Axis::Column, -RESIZE_STEP),
+                    _ => (Axis::Column, RESIZE_STEP),
+                };
+                if let Some(index) = self.active_index() {
+                    let tab = &mut self.tabs[index];
+                    if tab.root.move_divider(tab.focused, axis, delta) {
+                        self.schedule_save(cx);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, path, axis)) = &self.drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        let Some(bounds) = self.split_bounds.borrow().get(path).copied() else {
+            return;
+        };
+        let ratio = match axis {
+            Axis::Row => (event.position.x - bounds.origin.x) / bounds.size.width,
+            Axis::Column => (event.position.y - bounds.origin.y) / bounds.size.height,
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *tab_id)
+            && let Some(split) = tab.root.split_at_mut(path)
+        {
+            split.set_ratio(ratio);
+            self.schedule_save(cx);
+            cx.notify();
         }
     }
 
@@ -1170,6 +1431,7 @@ impl Workspace {
                 if let Some(tick) = tick {
                     s.prompted = tick;
                 }
+                self.schedule_save(cx);
                 if self.active.is_some()
                     && let Some(index) = self.active_index()
                 {
@@ -1199,6 +1461,12 @@ impl Workspace {
                     ..Response::ok()
                 })
             }
+            Request::RestoreAs { pane, argv } => {
+                self.known(pane)?;
+                self.panes.get_mut(&pane).unwrap().restore = (!argv.is_empty()).then_some(argv);
+                self.schedule_save(cx);
+                Ok(Response::ok())
+            }
             Request::Meta { pane, set, label } => {
                 self.known(pane)?;
                 let p = self.panes.get_mut(&pane).unwrap();
@@ -1212,6 +1480,7 @@ impl Workspace {
                 if let Some(label) = label {
                     p.label = label;
                 }
+                self.schedule_save(cx);
                 cx.notify();
                 Ok(Response::ok())
             }
@@ -1324,15 +1593,18 @@ impl Workspace {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Its empty space drags the window (see `render_top`); the cards
+        // occlude it so clicks reach them.
         let mut bar = div()
             .id("session-bar")
             .flex()
             .flex_row()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .items_center()
             .gap(px(4.))
             .px(px(6.))
-            .py(px(5.))
-            .bg(rgb(BAR))
             .overflow_x_scroll();
         for (position, index) in self.bar_order().into_iter().enumerate() {
             let tab = &self.tabs[index];
@@ -1368,8 +1640,10 @@ impl Workspace {
                     .bg(rgb(if active { CARD_ACTIVE } else { CARD }))
                     .font_family("Segoe UI")
                     .cursor_pointer()
+                    .occlude()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(index) = this.tabs.iter().position(|t| t.id == id) {
+                            this.close_panel(cx);
                             this.activate_tab(index);
                             this.changed(true, window, cx);
                         }
@@ -1427,6 +1701,31 @@ impl Workspace {
         bar
     }
 
+    /// The title bar: session cards, then the window buttons with the
+    /// status line under them. Empty space drags the window, and Windows
+    /// handles the buttons itself (snap layouts on maximize included).
+    fn render_top(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("titlebar")
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .h(px(TITLEBAR_HEIGHT))
+            .bg(rgb(BAR))
+            .window_control_area(WindowControlArea::Drag)
+            .child(self.render_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .flex_shrink_0()
+                    .max_w(px(640.))
+                    .child(render_window_buttons(window))
+                    .children(self.render_status(cx)),
+            )
+    }
+
     /// The active tab's stacks, the shown member in brackets, and any notice.
     fn render_status(&self, cx: &App) -> Option<impl IntoElement> {
         let stacks: Vec<String> = self
@@ -1458,24 +1757,23 @@ impl Workspace {
             div()
                 .flex()
                 .flex_row()
-                .flex_shrink_0()
-                .px(px(8.))
-                .py(px(2.))
+                .max_w_full()
+                .px(px(10.))
                 .gap(px(12.))
-                .bg(rgb(BAR))
                 .font_family("Segoe UI")
                 .text_size(px(12.))
-                .child(
+                .children(self.notice.clone().map(|notice| {
                     div()
-                        .flex_1()
+                        .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_color(rgb(0xE74856))
-                        .child(self.notice.clone().unwrap_or_default()),
-                )
+                        .child(notice)
+                }))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_color(rgb(TEXT))
                         .whitespace_nowrap()
                         .child(stacks.join("   |   ")),
@@ -1483,7 +1781,15 @@ impl Workspace {
         )
     }
 
-    fn render_node(&self, node: &Node, focused: PaneId, single: bool) -> AnyElement {
+    /// `path` leads from the tab's root to `node` through split children.
+    fn render_node(
+        &self,
+        node: &Node,
+        focused: PaneId,
+        single: bool,
+        path: Vec<bool>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match node {
             Node::Leaf(id) => {
                 let Some(pane) = self.panes.get(id) else {
@@ -1509,7 +1815,7 @@ impl Workspace {
             Node::Stack {
                 members, current, ..
             } => match members.get(*current) {
-                Some(member) => self.render_node(member, focused, single),
+                Some(member) => self.render_node(member, focused, single, path, cx),
                 None => div().into_any_element(),
             },
             Node::Split {
@@ -1518,9 +1824,42 @@ impl Workspace {
                 first,
                 second,
             } => {
-                let first = self.render_node(first, focused, single);
-                let second = self.render_node(second, focused, single);
-                let container = div().flex().size_full().overflow_hidden();
+                let mut first_path = path.clone();
+                first_path.push(false);
+                let mut second_path = path.clone();
+                second_path.push(true);
+                let first = self.render_node(first, focused, single, first_path, cx);
+                let second = self.render_node(second, focused, single, second_path, cx);
+
+                // Record where the split was laid out, for dragging its divider.
+                let bounds = Rc::clone(&self.split_bounds);
+                let key = path.clone();
+                let probe = canvas(
+                    move |b, _, _| {
+                        bounds.borrow_mut().insert(key, b);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full();
+
+                // A divider wider than its line, so it is easy to grab.
+                let tab = self.active.unwrap_or(0);
+                let grab = (path.clone(), *axis);
+                let divider = div()
+                    .id(SharedString::from(format!("divider-{path:?}")))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.drag = Some((tab, grab.0.clone(), grab.1));
+                            cx.stop_propagation();
+                        }),
+                    );
+                let container = div().relative().flex().size_full().overflow_hidden();
                 match axis {
                     Axis::Row => container
                         .flex_row()
@@ -1532,7 +1871,13 @@ impl Workspace {
                                 .overflow_hidden()
                                 .child(first),
                         )
-                        .child(div().h_full().w(px(1.)).flex_shrink_0().bg(rgb(DIVIDER)))
+                        .child(
+                            divider
+                                .h_full()
+                                .w(px(DIVIDER_GRAB))
+                                .cursor_col_resize()
+                                .child(div().h_full().w(px(1.)).bg(rgb(DIVIDER))),
+                        )
                         .child(div().h_full().flex_1().overflow_hidden().child(second)),
                     Axis::Column => container
                         .flex_col()
@@ -1544,9 +1889,16 @@ impl Workspace {
                                 .overflow_hidden()
                                 .child(first),
                         )
-                        .child(div().w_full().h(px(1.)).flex_shrink_0().bg(rgb(DIVIDER)))
+                        .child(
+                            divider
+                                .w_full()
+                                .h(px(DIVIDER_GRAB))
+                                .cursor_row_resize()
+                                .child(div().w_full().h(px(1.)).bg(rgb(DIVIDER))),
+                        )
                         .child(div().w_full().flex_1().overflow_hidden().child(second)),
                 }
+                .child(probe)
                 .into_any_element()
             }
         }
@@ -1580,6 +1932,52 @@ fn same_key(bound: &Keystroke, pressed: &Keystroke) -> bool {
         && bound.key.eq_ignore_ascii_case(&pressed.key)
 }
 
+/// Minimize, maximize or restore, and close, drawn like the system's.
+/// Each is marked as that button for Windows, which then handles clicks,
+/// hovering for snap layouts and the like; they occlude the drag area.
+fn render_window_buttons(window: &Window) -> impl IntoElement {
+    // Segoe Fluent Icons (Windows 11) has the caption glyphs at these points.
+    let button = |id: &'static str, glyph: char, area: WindowControlArea| {
+        let close = matches!(area, WindowControlArea::Close);
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h(px(CAPTION_HEIGHT))
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(10.))
+            .text_color(rgb(TEXT_ACTIVE))
+            .occlude()
+            .window_control_area(area)
+            .hover(move |style| {
+                if close {
+                    style.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF))
+                } else {
+                    style.bg(rgb(CARD_ACTIVE))
+                }
+            })
+            .child(glyph.to_string())
+    };
+    let maximize = if window.is_maximized() {
+        '\u{E923}'
+    } else {
+        '\u{E922}'
+    };
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .child(button("minimize", '\u{E921}', WindowControlArea::Min))
+        .child(button("maximize", maximize, WindowControlArea::Max))
+        .child(button("close", '\u{E8BB}', WindowControlArea::Close))
+}
+
+/// The title bar, as tall as the session cards.
+const TITLEBAR_HEIGHT: f32 = 52.;
+/// The window buttons, at the top of the title bar's right end.
+const CAPTION_HEIGHT: f32 = 30.;
 const BACKGROUND: u32 = 0x0C0C0C;
 const BAR: u32 = 0x202020;
 const CARD: u32 = 0x2A2A2A;
@@ -1587,6 +1985,10 @@ const CARD_ACTIVE: u32 = 0x3A3A3A;
 const ACCENT: u32 = 0x3A96DD;
 const ATTENTION: u32 = 0xF9A825;
 const DIVIDER: u32 = 0x333333;
+/// How wide a divider is to the pointer, around its 1px line.
+const DIVIDER_GRAB: f32 = 5.;
+/// What one resize key moves a divider by, as a share of its split.
+const RESIZE_STEP: f32 = 0.05;
 const TEXT: u32 = 0xB0B0B0;
 const TEXT_ACTIVE: u32 = 0xF2F2F2;
 const DIM: u32 = 0x767676;
@@ -1646,7 +2048,7 @@ impl Render for Workspace {
         {
             self.tabs[index].attention = false;
         }
-        if self.refocus && self.picker.is_none() {
+        if self.refocus && self.picker.is_none() && self.panel.is_none() {
             self.refocus = false;
             if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
                 pane.view.focus(window, cx);
@@ -1655,11 +2057,13 @@ impl Render for Workspace {
         let body = match self.active_index() {
             Some(index) => {
                 let tab = &self.tabs[index];
+                self.split_bounds.borrow_mut().clear();
                 match tab.zoomed {
-                    Some(pane) => self.render_node(&Node::Leaf(pane), pane, true),
+                    Some(pane) => self.render_node(&Node::Leaf(pane), pane, true, Vec::new(), cx),
                     None => {
                         let single = tab.root.visible_panes().len() == 1;
-                        self.render_node(&tab.root, tab.focused, single)
+                        let root = tab.root.clone();
+                        self.render_node(&root, tab.focused, single, Vec::new(), cx)
                     }
                 }
             }
@@ -1686,9 +2090,22 @@ impl Render for Workspace {
             .flex_col()
             .bg(rgb(BACKGROUND))
             .capture_key_down(cx.listener(Self::key_down))
-            .child(self.render_bar(cx))
-            .child(div().flex_1().overflow_hidden().child(body))
-            .children(self.render_status(cx))
+            .on_mouse_move(cx.listener(Self::drag_divider))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
+            .child(self.render_top(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .overflow_hidden()
+                    .child(body)
+                    .children(self.panel.clone().map(|panel| {
+                        div().absolute().inset_0().child(panel)
+                    })),
+            )
             .children(picker)
     }
 }

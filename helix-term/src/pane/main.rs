@@ -82,6 +82,7 @@ fn run(startup: Box<Startup>) -> Result<i32> {
         .spawn(move || {
             let mut out = BufWriter::new(io::stdout().lock());
             let mut styles = Styles::default();
+            let mut font: Option<proto::Font> = None;
             loop {
                 let frame = {
                     let (slot, ready) = &*writer;
@@ -93,6 +94,23 @@ fn run(startup: Box<Startup>) -> Result<i32> {
                         slot = ready.wait(slot).unwrap();
                     }
                 };
+                // The `[gui]` font, before the first frame and when it changes.
+                let wanted = proto::Font {
+                    family: frame.gui.font_family.clone(),
+                    size: frame.gui.font_size,
+                    features: frame
+                        .gui
+                        .font_features
+                        .iter()
+                        .map(|f| (f.tag, f.value))
+                        .collect(),
+                };
+                if font.as_ref() != Some(&wanted) {
+                    if proto::write_output(&mut out, &proto::Output::Font(wanted.clone())).is_err() {
+                        break;
+                    }
+                    font = Some(wanted);
+                }
                 let frame = styles.encode(&frame);
                 if proto::write_output(&mut out, &proto::Output::Frame(frame)).is_err() {
                     break;

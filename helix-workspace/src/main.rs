@@ -3,6 +3,8 @@
 mod config;
 mod helix;
 mod layout;
+mod panel;
+mod session;
 mod workspace;
 
 use std::env;
@@ -45,14 +47,68 @@ fn cascadia() -> TerminalAppearance {
         .with_cursor_blink(Some(false))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        report(&format!("Helix Workspace stopped:\n\n{info}"));
+    }));
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // The window has no console to print to.
+            report(&format!("Helix Workspace could not start:\n\n{error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+fn report(message: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            window: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    const MB_ICONERROR: u32 = 0x10;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("Helix Workspace").as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn report(message: &str) {
+    eprintln!("{message}");
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
     // hx-workspace [--config PATH] [PROGRAM ARGS...]: the first tab runs
     // PROGRAM, else the config's tab program, else the shell.
     let mut args = env::args_os().skip(1).peekable();
     let mut config_path = config::default_path();
-    if args.peek().is_some_and(|a| a == "--config") {
-        args.next();
-        config_path = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
+    let mut fresh = false;
+    loop {
+        if args.peek().is_some_and(|a| a == "--config") {
+            args.next();
+            config_path = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
+        } else if args.peek().is_some_and(|a| a == "--fresh") {
+            // Start clean instead of restoring the last session.
+            args.next();
+            fresh = true;
+        } else {
+            break;
+        }
     }
     let argv = args
         .map(|arg| {
@@ -61,12 +117,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let settings = config::load(config_path.as_deref());
+    // A program on the command line starts a one-off window: it neither
+    // restores the last session nor saves over it.
+    let session = (argv.is_empty() && settings.restore).then(session::path);
+    let restore = session
+        .as_deref()
+        .filter(|_| !fresh)
+        .and_then(session::load);
     let startup = match (&settings.tab, argv.is_empty()) {
         (Some(tab), true) => Startup {
             argv: tab.argv.clone(),
             cwd: tab.cwd.clone(),
+            restore,
+            session,
         },
-        _ => Startup { argv, cwd: None },
+        _ => Startup {
+            argv,
+            cwd: None,
+            restore,
+            session,
+        },
     };
     let launch_dir = env::current_dir()?;
 
@@ -90,6 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gpui_kit::init(cx);
             gpui_cn::init(cx);
             cx.bind_keys(default_key_bindings());
+            panel::init(cx);
             let socket_on_close = socket.clone();
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
@@ -102,7 +173,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let config = TerminalConfig::default()
                 .with_colors(campbell())
                 .with_appearance(cascadia());
-            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+            // The session bar is the title bar: it draws the window buttons
+            // and marks its empty space for dragging (workspace::render_top).
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Helix Workspace".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Helix Workspace");
                 cx.new(|cx| {
                     let workspace = Workspace::new(

@@ -22,13 +22,27 @@ jobs:
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           cargo build --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release --target x86_64-pc-windows-msvc --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release --target x86_64-pc-windows-msvc --test terminal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item target/x86_64-pc-windows-msvc/release/hx-workspace.exe hx-workspace.exe
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/hx-workspace.exe, target/x86_64-pc-windows-msvc/release/hxw.exe dist/
+          # hx-pane (Helix drawn natively in the window) is in the main
+          # workspace; the window looks for it next to hx-workspace.exe.
+          # Grammars come from the user's Helix runtime, so skip building them.
+          Push-Location ..
+          $env:HELIX_DISABLE_AUTO_GRAMMAR_BUILD = "1"
+          cargo build --locked --release --bin hx-pane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p helix-pane-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          Copy-Item ../target/release/hx-pane.exe dist/
       - uses: actions/upload-artifact@v7
         with:
           name: hx-workspace-windows-x64
           path: |
-            helix-workspace/hx-workspace.exe
+            helix-workspace/dist/
             helix-workspace/probes/redraw.ps1
           if-no-files-found: error

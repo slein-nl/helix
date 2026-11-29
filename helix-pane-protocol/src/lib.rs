@@ -167,9 +167,21 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The editor's `[gui]` font settings. Sent before the first frame and
+/// whenever they change; unset fields leave the window's choice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Font {
+    pub family: Option<String>,
+    /// Points.
+    pub size: Option<f32>,
+    /// OpenType features: a four-letter tag and its value.
+    pub features: Vec<([u8; 4], u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     Frame(Frame),
+    Font(Font),
 }
 
 /// Modifier bits for keys and the mouse.
@@ -395,6 +407,7 @@ fn read_message(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
 }
 
 const FRAME: u8 = 1;
+const FONT: u8 = 2;
 
 const KEY: u8 = 1;
 const MOUSE: u8 = 2;
@@ -405,6 +418,29 @@ const CLOSE: u8 = 6;
 
 pub fn write_output(w: &mut impl Write, output: &Output) -> io::Result<()> {
     match output {
+        Output::Font(font) => {
+            let mut e = Enc::new(FONT);
+            match &font.family {
+                None => e.u8(0),
+                Some(family) => {
+                    e.u8(1);
+                    e.str(family);
+                }
+            }
+            match font.size {
+                None => e.u8(0),
+                Some(size) => {
+                    e.u8(1);
+                    e.u32(size.to_bits());
+                }
+            }
+            e.u16(font.features.len() as u16);
+            for (tag, value) in &font.features {
+                e.0.extend_from_slice(tag);
+                e.u32(*value);
+            }
+            e.finish(w)
+        }
         Output::Frame(frame) => {
             let mut e = Enc::new(FRAME);
             e.u16(frame.width);
@@ -508,6 +544,26 @@ pub fn read_output(r: &mut impl Read) -> io::Result<Option<Output>> {
     };
     let mut d = Dec(&body);
     match tag {
+        FONT => {
+            let family = match d.u8()? {
+                0 => None,
+                _ => Some(d.str()?),
+            };
+            let size = match d.u8()? {
+                0 => None,
+                _ => Some(f32::from_bits(d.u32()?)),
+            };
+            let mut features = Vec::new();
+            for _ in 0..d.u16()? {
+                let tag: [u8; 4] = d.take(4)?.try_into().unwrap();
+                features.push((tag, d.u32()?));
+            }
+            Ok(Some(Output::Font(Font {
+                family,
+                size,
+                features,
+            })))
+        }
         FRAME => {
             let width = d.u16()?;
             let height = d.u16()?;
@@ -843,9 +899,16 @@ mod tests {
                 prompt_top: Some(1),
             }),
         };
+        let font = Font {
+            family: Some("Iosevka Term".into()),
+            size: Some(12.5),
+            features: vec![(*b"calt", 0), (*b"ss01", 1)],
+        };
         let mut bytes = Vec::new();
+        write_output(&mut bytes, &Output::Font(font.clone())).unwrap();
         write_output(&mut bytes, &Output::Frame(frame.clone())).unwrap();
         let mut r = bytes.as_slice();
+        assert_eq!(read_output(&mut r).unwrap(), Some(Output::Font(font)));
         assert_eq!(read_output(&mut r).unwrap(), Some(Output::Frame(frame)));
         assert_eq!(read_output(&mut r).unwrap(), None);
     }
