@@ -14,6 +14,20 @@ pub fn modifiers(state: ModifiersState) -> KeyModifiers {
     modifiers
 }
 
+pub fn zoom_key(event: &WindowKeyEvent, modifiers: KeyModifiers) -> Option<i32> {
+    if event.state != ElementState::Pressed
+        || modifiers - KeyModifiers::SHIFT != KeyModifiers::CONTROL
+    {
+        return None;
+    }
+
+    match &event.logical_key {
+        Key::Character(text) if matches!(text.as_str(), "+" | "=") => Some(1),
+        Key::Character(text) if text == "-" => Some(-1),
+        _ => None,
+    }
+}
+
 pub fn key(event: WindowKeyEvent, modifiers: KeyModifiers) -> Option<FrontendEvent> {
     if event.state != ElementState::Pressed {
         return None;

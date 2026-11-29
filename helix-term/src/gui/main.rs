@@ -162,6 +162,7 @@ impl WindowApp {
             pointer: None,
             drag: None,
             scroll_remainder: (0., 0.),
+            zoom_scroll_remainder: 0.,
         });
         Ok(())
     }
@@ -242,6 +243,7 @@ struct DesktopWindow {
     pointer: Option<PhysicalPosition<f64>>,
     drag: Option<MouseButton>,
     scroll_remainder: (f64, f64),
+    zoom_scroll_remainder: f64,
 }
 
 impl DesktopWindow {
@@ -286,6 +288,7 @@ impl DesktopWindow {
                     self.window.request_redraw();
                     self.drag = None;
                     self.modifiers = KeyModifiers::empty();
+                    self.zoom_scroll_remainder = 0.;
                 }
                 send_input(if focused {
                     Event::FocusGained
@@ -297,13 +300,21 @@ impl DesktopWindow {
                 send(FrontendEvent::ThemeChanged(theme_mode(theme)));
                 self.window.request_redraw();
             }
-            WindowEvent::ModifiersChanged(mods) => self.modifiers = input::modifiers(mods.state()),
+            WindowEvent::ModifiersChanged(mods) => {
+                let modifiers = input::modifiers(mods.state());
+                if modifiers != self.modifiers {
+                    self.zoom_scroll_remainder = 0.;
+                }
+                self.modifiers = modifiers;
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } => {
-                if let Some(event) = input::key(event, self.modifiers) {
+                if let Some(steps) = input::zoom_key(&event, self.modifiers) {
+                    self.zoom(steps, send_input);
+                } else if let Some(event) = input::key(event, self.modifiers) {
                     send(event);
                 }
             }
@@ -339,6 +350,16 @@ impl DesktopWindow {
                     self.mouse(kind, send_input);
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } if self.modifiers == KeyModifiers::CONTROL => {
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    // Trackpad zoom should have the same sensitivity at every font size.
+                    MouseScrollDelta::PixelDelta(pos) => pos.y / (40. * self.window.scale_factor()),
+                };
+                let amount = delta + self.zoom_scroll_remainder;
+                self.zoom_scroll_remainder = amount.fract();
+                self.zoom(amount.clamp(-32., 32.) as i32, send_input);
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
@@ -361,6 +382,12 @@ impl DesktopWindow {
             _ => (),
         }
         Ok(())
+    }
+
+    fn zoom(&mut self, steps: i32, send: impl Fn(Event)) {
+        if self.renderer.zoom(steps, self.window.scale_factor()) {
+            self.resize(self.window.inner_size(), send);
+        }
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>, send: impl Fn(Event)) {

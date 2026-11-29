@@ -59,6 +59,10 @@ an unset background use pure black in the window. Clipboard paste uses the
 configured Helix clipboard provider. The window shortcut is `Ctrl+Shift+V`,
 or `Cmd+V` on macOS.
 
+`Ctrl++` (or `Ctrl+=`), `Ctrl+-`, and `Ctrl` with the scroll wheel change
+the text size in the current window. The change lasts until you close the
+window or reload a different configured font size.
+
 To use your terminal's font settings, add a `[gui]` table to Helix's
 `config.toml`. Font sizes are in points. On Linux, `hx-gui` uses Fontconfig
 to resolve family names and aliases such as `monospace` when `fc-match`

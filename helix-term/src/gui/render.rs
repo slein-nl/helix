@@ -55,6 +55,9 @@ impl Grid {
 }
 
 const COLORS: (u32, u32) = (0xe0e0e0, 0x000000);
+const PIXELS_PER_POINT: f64 = 96. / 72.;
+const DEFAULT_FONT_PIXELS: f64 = 15.;
+const DEFAULT_FONT_POINTS: f32 = (DEFAULT_FONT_PIXELS / PIXELS_PER_POINT) as f32;
 
 struct Scene {
     frame: Frame,
@@ -71,6 +74,7 @@ pub struct Renderer {
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     glyphs: Glyphs,
     font_config: GuiConfig,
+    font_size_override: Option<f32>,
     pub grid: Grid,
     size: PhysicalSize<u32>,
     scene: Option<Scene>,
@@ -107,6 +111,7 @@ impl Renderer {
                 shapes: HashMap::new(),
             },
             font_config: config.clone(),
+            font_size_override: None,
             grid: Grid {
                 cell_width: 1,
                 cell_height: 1,
@@ -127,20 +132,35 @@ impl Renderer {
             return false;
         }
 
+        if self.font_config.font_size != config.font_size {
+            self.font_size_override = None;
+        }
         self.font_config = config.clone();
         self.glyphs.font = Font::resolve(&self.glyphs.fonts, config);
         self.rescale(scale);
         true
     }
 
+    pub fn zoom(&mut self, steps: i32, scale: f64) -> bool {
+        let base = self.font_config.font_size.unwrap_or(DEFAULT_FONT_POINTS);
+        let current = self.font_size_override.unwrap_or(base);
+        let size = (current + steps as f32).clamp(1., 256.);
+        if size == current {
+            return false;
+        }
+
+        self.font_size_override = (size != base).then_some(size);
+        self.rescale(scale);
+        true
+    }
+
     pub fn rescale(&mut self, scale: f64) {
-        let size = self
-            .font_config
-            .font_size
-            .map_or((15. * scale) as f32, |points| {
-                // Logical pixels are 1/96 inch and font points are 1/72 inch.
-                (f64::from(points) * (96. / 72.) * scale).round().max(1.) as f32
-            });
+        let points = self.font_size_override.or(self.font_config.font_size);
+        let size = points.map_or((DEFAULT_FONT_PIXELS * scale) as f32, |points| {
+            (f64::from(points) * PIXELS_PER_POINT * scale)
+                .round()
+                .max(1.) as f32
+        });
         let Glyphs {
             fonts, font, text, ..
         } = &mut self.glyphs;
@@ -149,7 +169,8 @@ impl Renderer {
             font.line_height(fonts, size)
                 .unwrap_or_else(|| (size * (20. / 15.)).ceil())
         } else {
-            (20. * scale).ceil() as f32
+            let scaled_height = points.map_or(20. * scale, |_| f64::from(size) * (20. / 15.));
+            scaled_height.ceil() as f32
         };
         text.set_metrics(fonts, Metrics::new(size, line));
         text.set_text(fonts, "M", &font.attrs(false, false), Shaping::Advanced);
