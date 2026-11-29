@@ -30,12 +30,17 @@
 //!
 //! `{ "panel": { "command": [...] } }` toggles a panel over the panes whose
 //! tree comes from that program (see `panel.rs` for what it speaks).
+//!
+//! `"appearance"` sets fonts, colours and the title bar (see `theme.rs`);
+//! an including file's settings merge over the included one's.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use gpui_kit::Keystroke;
 use serde_json::Value;
+
+use crate::theme::Theme;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyAction {
@@ -134,6 +139,8 @@ pub struct Config {
     pub dir: Option<PathBuf>,
     /// Restore the last session on start (`"restore": false` turns it off).
     pub restore: bool,
+    /// Fonts, colours and the title bar (`"appearance"`, see `theme.rs`).
+    pub theme: Theme,
     /// Problems found while loading, shown on the bar.
     pub errors: Vec<String>,
 }
@@ -242,6 +249,7 @@ pub fn load(path: Option<&Path>) -> Config {
             Err(e) => errors.push(format!("key {key}: {e}")),
         }
     }
+    config.theme = Theme::load(raw.get("appearance"), &mut errors);
     config.errors = errors;
     config
 }
@@ -272,6 +280,17 @@ fn read(path: &Path, into: &mut serde_json::Map<String, Value>, errors: &mut Vec
             // Merge key maps so an including file adds bindings.
             (Some(Value::Object(existing)), Value::Object(more)) if key == "keys" => {
                 existing.extend(more);
+            }
+            // And appearance, its colour maps included, setting by setting.
+            (Some(Value::Object(existing)), Value::Object(more)) if key == "appearance" => {
+                for (name, value) in more {
+                    match (existing.get_mut(&name), value) {
+                        (Some(Value::Object(inner)), Value::Object(more)) => inner.extend(more),
+                        (_, value) => {
+                            existing.insert(name, value);
+                        }
+                    }
+                }
             }
             (_, value) => {
                 into.insert(key, value);
@@ -449,18 +468,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("base.json"),
-            r#"{ "shell": ["pwsh"], "keys": { "ctrl-alt-g": { "run": ["{config_dir}/g.cmd"] } } }"#,
+            r##"{ "shell": ["pwsh"], "keys": { "ctrl-alt-g": { "run": ["{config_dir}/g.cmd"] } },
+                "appearance": { "font-size": 12, "colors": { "bar": "#111111" } } }"##,
         )
         .unwrap();
         std::fs::write(
             dir.join("config.json"),
-            r#"{ "include": "base.json", "keys": { "ctrl-alt-z": null, "ctrl-alt-e": { "pick": { "command": "stack" } },
-                "ctrl-alt-o": { "panel": { "command": ["overview.exe"] } } } }"#,
+            r##"{ "include": "base.json", "keys": { "ctrl-alt-z": null, "ctrl-alt-e": { "pick": { "command": "stack" } },
+                "ctrl-alt-o": { "panel": { "command": ["overview.exe"] } } },
+                "appearance": { "colors": { "card": "#222222" } } }"##,
         )
         .unwrap();
         let config = load(Some(&dir.join("config.json")));
         assert!(config.errors.is_empty(), "{:?}", config.errors);
         assert_eq!(config.shell, vec!["pwsh"]);
+        // Appearance merges setting by setting, colours one by one.
+        assert_eq!(config.theme.font_size, 12.);
+        assert_eq!(config.theme.color("bar"), 0x111111);
+        assert_eq!(config.theme.color("card"), 0x222222);
         let find = |k: &'static str| {
             let wanted = Keystroke::parse(k).unwrap();
             config

@@ -23,6 +23,7 @@ use crate::config::{Builtin, Config, KeyAction, Pick, PickSource, fill};
 use crate::helix::{HelixLaunch, HelixPane};
 use crate::panel::{Panel, PanelEvent};
 use crate::session::{Saved, SavedPane, SavedTab};
+use crate::theme::{Cursor, Theme};
 use crate::layout::{Axis, Node};
 
 pub type Ask = (Request, async_channel::Sender<Response>);
@@ -452,7 +453,12 @@ impl Workspace {
         let config = self.terminal_config.clone();
         let engine = Engine::new(LocalPty::new(options), EngineOptions::default())
             .with_abnormal_exit_runtime(std::time::Duration::ZERO);
-        let source = DefaultCursor(engine, CursorShape::Bar);
+        let shape = match self.settings.theme.cursor {
+            Cursor::Bar => CursorShape::Bar,
+            Cursor::Block => CursorShape::Block,
+            Cursor::Underline => CursorShape::Underline,
+        };
+        let source = DefaultCursor(engine, shape);
         let terminal = cx.new(|cx| TerminalState::new(source, config, window, cx));
         self.add_pane(id, PaneView::Terminal(terminal), launch, window, cx);
         id
@@ -780,7 +786,8 @@ impl Workspace {
                 let mut command = self.command(program, args);
                 // It outlives the pane that was focused when it started.
                 command.env_remove(PANE_ENV);
-                let panel = cx.new(|cx| Panel::new(command, window, cx));
+                let theme = self.settings.theme.clone();
+                let panel = cx.new(|cx| Panel::new(command, theme, window, cx));
                 let events = cx.subscribe_in(&panel, window, |this, _, event, _, cx| match event {
                     PanelEvent::Close => this.close_panel(cx),
                 });
@@ -1593,6 +1600,7 @@ impl Workspace {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.settings.theme;
         // Its empty space drags the window (see `render_top`); the cards
         // occlude it so clicks reach them.
         let mut bar = div()
@@ -1618,11 +1626,11 @@ impl Workspace {
                 String::new()
             };
             let border = if tab.attention {
-                rgb(ATTENTION)
+                rgb(theme.color("attention"))
             } else if active {
-                rgb(ACCENT)
+                rgb(theme.color("accent"))
             } else {
-                rgb(CARD)
+                rgb(theme.color("card"))
             };
             bar = bar.child(
                 div()
@@ -1637,8 +1645,8 @@ impl Workspace {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(border)
-                    .bg(rgb(if active { CARD_ACTIVE } else { CARD }))
-                    .font_family("Segoe UI")
+                    .bg(rgb(theme.color(if active { "card-active" } else { "card" })))
+                    .font_family(theme.ui_font_family.clone())
                     .cursor_pointer()
                     .occlude()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1658,7 +1666,7 @@ impl Workspace {
                                 div()
                                     .size(px(8.))
                                     .rounded_full()
-                                    .bg(rgb(status_color(&status))),
+                                    .bg(rgb(theme.status_color(&status))),
                             )
                             .child(
                                 div()
@@ -1668,10 +1676,10 @@ impl Workspace {
                                     .text_ellipsis()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if active { TEXT_ACTIVE } else { TEXT }))
+                                    .text_color(rgb(theme.color(if active { "text-active" } else { "text" })))
                                     .child(heading),
                             )
-                            .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(
+                            .child(div().text_size(px(11.)).text_color(rgb(theme.color("dim"))).child(
                                 if tab.attention {
                                     format!("\u{1F514} {hint}")
                                 } else {
@@ -1691,10 +1699,10 @@ impl Workspace {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(theme.color("text")))
                                     .child(detail),
                             )
-                            .child(div().text_color(rgb(status_color(&status))).child(status)),
+                            .child(div().text_color(rgb(theme.status_color(&status))).child(status)),
                     ),
             );
         }
@@ -1705,14 +1713,16 @@ impl Workspace {
     /// status line under them. Empty space drags the window, and Windows
     /// handles the buttons itself (snap layouts on maximize included).
     fn render_top(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // With the system's title bar, the bar is just the cards and status.
+        let custom = !self.settings.theme.system_titlebar;
         div()
             .id("titlebar")
             .flex()
             .flex_row()
             .flex_shrink_0()
             .h(px(TITLEBAR_HEIGHT))
-            .bg(rgb(BAR))
-            .window_control_area(WindowControlArea::Drag)
+            .bg(rgb(self.settings.theme.color("bar")))
+            .when(custom, |d| d.window_control_area(WindowControlArea::Drag))
             .child(self.render_bar(cx))
             .child(
                 div()
@@ -1721,13 +1731,15 @@ impl Workspace {
                     .items_end()
                     .flex_shrink_0()
                     .max_w(px(640.))
-                    .child(render_window_buttons(window))
+                    .when(custom, |d| d.child(render_window_buttons(window, &self.settings.theme)))
+                    .when(!custom, |d| d.justify_center().h_full())
                     .children(self.render_status(cx)),
             )
     }
 
     /// The active tab's stacks, the shown member in brackets, and any notice.
     fn render_status(&self, cx: &App) -> Option<impl IntoElement> {
+        let theme = &self.settings.theme;
         let stacks: Vec<String> = self
             .active_index()
             .map(|i| {
@@ -1760,7 +1772,7 @@ impl Workspace {
                 .max_w_full()
                 .px(px(10.))
                 .gap(px(12.))
-                .font_family("Segoe UI")
+                .font_family(theme.ui_font_family.clone())
                 .text_size(px(12.))
                 .children(self.notice.clone().map(|notice| {
                     div()
@@ -1768,13 +1780,13 @@ impl Workspace {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(rgb(0xE74856))
+                        .text_color(rgb(theme.color("error")))
                         .child(notice)
                 }))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(theme.color("text")))
                         .whitespace_nowrap()
                         .child(stacks.join("   |   ")),
                 ),
@@ -1795,11 +1807,11 @@ impl Workspace {
                 let Some(pane) = self.panes.get(id) else {
                     return div().into_any_element();
                 };
-                let border = if *id == focused && !single {
-                    ACCENT
+                let border = self.settings.theme.color(if *id == focused && !single {
+                    "accent"
                 } else {
-                    BACKGROUND
-                };
+                    "background"
+                });
                 div()
                     .size_full()
                     .overflow_hidden()
@@ -1876,7 +1888,7 @@ impl Workspace {
                                 .h_full()
                                 .w(px(DIVIDER_GRAB))
                                 .cursor_col_resize()
-                                .child(div().h_full().w(px(1.)).bg(rgb(DIVIDER))),
+                                .child(div().h_full().w(px(1.)).bg(rgb(self.settings.theme.color("divider")))),
                         )
                         .child(div().h_full().flex_1().overflow_hidden().child(second)),
                     Axis::Column => container
@@ -1894,7 +1906,7 @@ impl Workspace {
                                 .w_full()
                                 .h(px(DIVIDER_GRAB))
                                 .cursor_row_resize()
-                                .child(div().w_full().h(px(1.)).bg(rgb(DIVIDER))),
+                                .child(div().w_full().h(px(1.)).bg(rgb(self.settings.theme.color("divider")))),
                         )
                         .child(div().w_full().flex_1().overflow_hidden().child(second)),
                 }
@@ -1935,7 +1947,8 @@ fn same_key(bound: &Keystroke, pressed: &Keystroke) -> bool {
 /// Minimize, maximize or restore, and close, drawn like the system's.
 /// Each is marked as that button for Windows, which then handles clicks,
 /// hovering for snap layouts and the like; they occlude the drag area.
-fn render_window_buttons(window: &Window) -> impl IntoElement {
+fn render_window_buttons(window: &Window, theme: &Theme) -> impl IntoElement {
+    let (text, hover) = (theme.color("text-active"), theme.color("card-active"));
     // Segoe Fluent Icons (Windows 11) has the caption glyphs at these points.
     let button = |id: &'static str, glyph: char, area: WindowControlArea| {
         let close = matches!(area, WindowControlArea::Close);
@@ -1948,14 +1961,14 @@ fn render_window_buttons(window: &Window) -> impl IntoElement {
             .h(px(CAPTION_HEIGHT))
             .font_family("Segoe Fluent Icons")
             .text_size(px(10.))
-            .text_color(rgb(TEXT_ACTIVE))
+            .text_color(rgb(text))
             .occlude()
             .window_control_area(area)
             .hover(move |style| {
                 if close {
                     style.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF))
                 } else {
-                    style.bg(rgb(CARD_ACTIVE))
+                    style.bg(rgb(hover))
                 }
             })
             .child(glyph.to_string())
@@ -1978,30 +1991,10 @@ fn render_window_buttons(window: &Window) -> impl IntoElement {
 const TITLEBAR_HEIGHT: f32 = 52.;
 /// The window buttons, at the top of the title bar's right end.
 const CAPTION_HEIGHT: f32 = 30.;
-const BACKGROUND: u32 = 0x0C0C0C;
-const BAR: u32 = 0x202020;
-const CARD: u32 = 0x2A2A2A;
-const CARD_ACTIVE: u32 = 0x3A3A3A;
-const ACCENT: u32 = 0x3A96DD;
-const ATTENTION: u32 = 0xF9A825;
-const DIVIDER: u32 = 0x333333;
 /// How wide a divider is to the pointer, around its 1px line.
 const DIVIDER_GRAB: f32 = 5.;
 /// What one resize key moves a divider by, as a share of its split.
 const RESIZE_STEP: f32 = 0.05;
-const TEXT: u32 = 0xB0B0B0;
-const TEXT_ACTIVE: u32 = 0xF2F2F2;
-const DIM: u32 = 0x767676;
-
-fn status_color(status: &str) -> u32 {
-    match status {
-        "working" | "running" | "busy" => 0x3B78FF,
-        "waiting" | "input" | "permission" => ATTENTION,
-        "idle" | "done" | "ready" => 0x16C60C,
-        s if s.starts_with("exited") || s == "failed" || s == "error" => 0xE74856,
-        _ => 0x555555,
-    }
-}
 
 /// A source whose programs start with `shape` as the cursor and can still
 /// change it, as WezTerm's default cursor style works. (The element's
@@ -2088,7 +2081,7 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(self.settings.theme.color("background")))
             .capture_key_down(cx.listener(Self::key_down))
             .on_mouse_move(cx.listener(Self::drag_divider))
             .on_mouse_up(

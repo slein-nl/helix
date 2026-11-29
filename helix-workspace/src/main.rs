@@ -5,6 +5,7 @@ mod helix;
 mod layout;
 mod panel;
 mod session;
+mod theme;
 mod workspace;
 
 use std::env;
@@ -19,32 +20,28 @@ use hx_workspace::{Response, socket_path};
 
 use workspace::{Ask, Startup, Workspace};
 
-// Match the WezTerm and Windows Terminal profile used for comparison:
-// Cascadia Mono 13pt, the Campbell palette and a steady bar cursor.
-fn campbell() -> TerminalColors {
-    const PALETTE: [u32; 16] = [
-        0x0C0C0C, 0xC50F1F, 0x13A10E, 0xC19C00, 0x0037DA, 0x881798, 0x3A96DD, 0xCCCCCC,
-        0x767676, 0xE74856, 0x16C60C, 0xF9F1A5, 0x3B78FF, 0xB4009E, 0x61D6D6, 0xF2F2F2,
-    ];
+// The terminals' colours and font, from the config's appearance (by
+// default Cascadia Mono 13pt and Windows Terminal's Campbell palette).
+fn colors(theme: &theme::Theme) -> TerminalColors {
     let rgb = |c: u32| Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-    PALETTE.iter().enumerate().fold(
-        TerminalColors::new(rgb(0xCCCCCC), rgb(0x0C0C0C))
-            .with_cursor(rgb(0xFFFFFF))
-            .with_selection(rgb(0xFFFFFF), rgb(0x0C0C0C)),
+    theme.palette.iter().enumerate().fold(
+        TerminalColors::new(rgb(theme.foreground), rgb(theme.background))
+            .with_cursor(rgb(theme.cursor_color))
+            .with_selection(rgb(theme.selection_background), rgb(theme.selection_foreground)),
         |colors, (index, &color)| colors.with_palette_entry(index as u8, rgb(color)),
     )
 }
 
-fn cascadia() -> TerminalAppearance {
+fn appearance(theme: &theme::Theme) -> TerminalAppearance {
     TerminalAppearance::default()
-        .with_font_family("Cascadia Mono")
-        // 13pt at 96 DPI; GPUI sizes are logical pixels.
-        .with_font_size(px(13.0 * 96.0 / 72.0))
-        .with_padding(px(8.0))
+        .with_font_family(theme.font_family.clone())
+        // Points at 96 DPI; GPUI sizes are logical pixels.
+        .with_font_size(px(theme.font_size * 96.0 / 72.0))
+        .with_padding(px(theme.padding))
         // No cursor shape here: the appearance's would override the one a
-        // program asks for. Terminals default to a bar instead (see
+        // program asks for. Terminals start with the theme's instead (see
         // `workspace::DefaultCursor`), and Helix sets its own.
-        .with_cursor_blink(Some(false))
+        .with_cursor_blink(Some(theme.cursor_blink))
 }
 
 fn main() -> std::process::ExitCode {
@@ -171,14 +168,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             .detach();
 
             let config = TerminalConfig::default()
-                .with_colors(campbell())
-                .with_appearance(cascadia());
+                .with_colors(colors(&settings.theme))
+                .with_appearance(appearance(&settings.theme));
             // The session bar is the title bar: it draws the window buttons
             // and marks its empty space for dragging (workspace::render_top).
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Helix Workspace".into()),
-                    appears_transparent: true,
+                    appears_transparent: !settings.theme.system_titlebar,
                     traffic_light_position: None,
                 }),
                 ..WindowOptions::default()

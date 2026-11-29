@@ -42,6 +42,8 @@ use gpui_kit::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::theme::Theme;
+
 pub enum PanelEvent {
     Close,
 }
@@ -180,6 +182,7 @@ impl Drop for Provider {
 
 pub struct Panel {
     command: Command,
+    theme: Theme,
     provider: Option<Provider>,
     nodes: Vec<Node>,
     roots: Vec<usize>,
@@ -205,15 +208,10 @@ pub struct Panel {
 
 const ROW_HEIGHT: f32 = 22.;
 const INDENT: f32 = 18.;
-const PANEL_BG: u32 = 0x141414;
-const SELECTED_BG: u32 = 0x2C3E50;
-const BORDER: u32 = 0x333333;
-const TEXT: u32 = 0xCCCCCC;
-const DIM: u32 = 0x767676;
 
 impl Panel {
     /// `command` is the provider, ready to start (environment and folder set).
-    pub fn new(command: Command, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(command: Command, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subscriptions = vec![cx.subscribe_in(
             &search,
@@ -235,6 +233,7 @@ impl Panel {
         }));
         Self {
             command,
+            theme,
             provider: None,
             nodes: Vec::new(),
             roots: Vec::new(),
@@ -545,6 +544,8 @@ impl Panel {
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let selected = self.selected_row();
+        let selected_bg = self.theme.color("panel-selected");
+        let dim = self.theme.color("dim");
         range
             .filter_map(|i| {
                 let row = *self.rows.get(i)?;
@@ -564,7 +565,7 @@ impl Panel {
                         .h(px(ROW_HEIGHT))
                         .pl(px(8. + INDENT * row.depth as f32))
                         .pr(px(8.))
-                        .when(selected == Some(i), |d| d.bg(rgb(SELECTED_BG)))
+                        .when(selected == Some(i), |d| d.bg(rgb(selected_bg)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -579,10 +580,10 @@ impl Panel {
                             div()
                                 .w(px(16.))
                                 .flex_shrink_0()
-                                .text_color(rgb(DIM))
+                                .text_color(rgb(dim))
                                 .child(marker),
                         )
-                        .child(render_line(&node.label))
+                        .child(render_line(&node.label, &self.theme))
                         .into_any_element(),
                 )
             })
@@ -617,25 +618,32 @@ impl Render for Panel {
             .map(|(key, label)| format!("{key} {label}"))
             .collect::<Vec<_>>()
             .join("  \u{B7}  ");
-        let notice = self.notice.clone().map(|(text, level)| {
+        let theme = &self.theme;
+        let (background, border, text, dim) = (
+            theme.color("panel-background"),
+            theme.color("panel-border"),
+            theme.color("panel-text"),
+            theme.color("dim"),
+        );
+        let notice = self.notice.clone().map(|(notice, level)| {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_color(rgb(match level.as_str() {
-                    "error" => 0xE74856,
-                    "warning" => 0xF9F1A5,
-                    _ => 0x61D6D6,
+                    "error" => theme.color("error"),
+                    "warning" => theme.color("bright_yellow"),
+                    _ => theme.color("bright_cyan"),
                 }))
-                .child(text)
+                .child(notice)
         });
         div()
             .id("panel")
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PANEL_BG))
-            .text_color(rgb(TEXT))
-            .font_family("Cascadia Mono")
+            .bg(rgb(background))
+            .text_color(rgb(text))
+            .font_family(theme.font_family.clone())
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &ToList, window, cx| this.focus_list(window, cx)))
@@ -645,8 +653,8 @@ impl Render for Panel {
                     .px(px(8.))
                     .py(px(6.))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .font_family("Segoe UI")
+                    .border_color(rgb(border))
+                    .font_family(theme.ui_font_family.clone())
                     .key_context(SEARCH_CONTEXT)
                     .child(gpui_cn::Input::new(&self.search)),
             )
@@ -690,7 +698,7 @@ impl Render for Panel {
                             .h_full()
                             .py(px(4.))
                             .children(empty.map(|text| {
-                                div().px(px(12.)).text_color(rgb(DIM)).child(text)
+                                div().px(px(12.)).text_color(rgb(dim)).child(text)
                             }))
                             .child(
                                 uniform_list("panel-rows", count, cx.processor(|this, range, _, cx| {
@@ -709,11 +717,11 @@ impl Render for Panel {
                             .h_full()
                             .overflow_y_scroll()
                             .border_l_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(border))
                             .px(px(12.))
                             .py(px(8.))
                             .children(self.detail().iter().map(|line| {
-                                div().min_h(px(18.)).child(styled_line(line))
+                                div().min_h(px(18.)).child(styled_line(line, theme))
                             })),
                     ),
             )
@@ -726,8 +734,8 @@ impl Render for Panel {
                     .px(px(10.))
                     .py(px(4.))
                     .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .font_family("Segoe UI")
+                    .border_color(rgb(border))
+                    .font_family(theme.ui_font_family.clone())
                     .text_size(px(12.))
                     .child(
                         div()
@@ -736,7 +744,7 @@ impl Render for Panel {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(dim))
                             .child(format!("/ search  \u{B7}  Esc close  \u{B7}  {hints}")),
                     )
                     .children(notice)
@@ -744,7 +752,7 @@ impl Render for Panel {
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(dim))
                             .child(self.status.clone()),
                     ),
             )
@@ -758,21 +766,26 @@ impl Focusable for Panel {
 }
 
 /// One line of spans as one text, which wraps where its container lets it.
-fn styled_line(line: &[Span]) -> StyledText {
+fn styled_line(line: &[Span], theme: &Theme) -> StyledText {
+    let (text_color, dim_color, background) = (
+        theme.color("panel-text"),
+        theme.color("dim"),
+        theme.color("panel-background"),
+    );
     let mut text = String::new();
     let mut highlights = Vec::new();
     for span in line {
         let start = text.len();
         text.push_str(&span.text);
-        let look = Look::parse(&span.style);
-        let mut color = look.color.unwrap_or(TEXT);
+        let look = Look::parse(&span.style, theme);
+        let mut color = look.color.unwrap_or(text_color);
         if look.dim {
-            color = look.color.map(dim).unwrap_or(DIM);
+            color = look.color.map(|c| dim(c, background)).unwrap_or(dim_color);
         }
         let mut style = HighlightStyle::default();
         if look.reverse {
             style.background_color = Some(rgb(color).into());
-            style.color = Some(rgb(PANEL_BG).into());
+            style.color = Some(rgb(background).into());
         } else {
             style.color = Some(rgb(color).into());
         }
@@ -788,13 +801,13 @@ fn styled_line(line: &[Span]) -> StyledText {
 }
 
 /// A tree row's label: one line, clipped.
-fn render_line(line: &[Span]) -> impl IntoElement {
+fn render_line(line: &[Span], theme: &Theme) -> impl IntoElement {
     div()
         .flex_1()
         .min_w(px(0.))
         .overflow_hidden()
         .whitespace_nowrap()
-        .child(styled_line(line))
+        .child(styled_line(line, theme))
 }
 
 #[derive(Default)]
@@ -807,7 +820,7 @@ struct Look {
 }
 
 impl Look {
-    fn parse(style: &str) -> Self {
+    fn parse(style: &str, theme: &Theme) -> Self {
         let mut look = Look::default();
         for word in style.split_whitespace() {
             match word {
@@ -815,39 +828,18 @@ impl Look {
                 "italic" => look.italic = true,
                 "dim" => look.dim = true,
                 "reverse" => look.reverse = true,
-                color => look.color = colour(color).or(look.color),
+                color => look.color = theme.named(color).or(look.color),
             }
         }
         look
     }
 }
 
-/// Colours readable on the panel's dark background.
-fn colour(name: &str) -> Option<u32> {
-    Some(match name {
-        "red" => 0xE74856,
-        "green" => 0x16C60C,
-        "yellow" => 0xC19C00,
-        "blue" => 0x3B8EEA,
-        "magenta" => 0xC266D9,
-        "cyan" => 0x3A96DD,
-        "white" => 0xCCCCCC,
-        "bright_red" => 0xFF6E6E,
-        "bright_green" => 0x5AF78E,
-        "bright_yellow" => 0xF9F1A5,
-        "bright_blue" => 0x6CA8FF,
-        "bright_magenta" => 0xF27AF2,
-        "bright_cyan" => 0x61D6D6,
-        "bright_white" => 0xF2F2F2,
-        _ => return None,
-    })
-}
-
-/// A colour two thirds of the way to the background.
-fn dim(color: u32) -> u32 {
+/// A colour a third of the way to the background.
+fn dim(color: u32, background: u32) -> u32 {
     let mix = |shift: u32| {
         let c = (color >> shift) & 0xFF;
-        let b = (PANEL_BG >> shift) & 0xFF;
+        let b = (background >> shift) & 0xFF;
         (c * 2 / 3 + b / 3) << shift
     };
     mix(16) | mix(8) | mix(0)
@@ -875,7 +867,7 @@ mod tests {
             serde_json::from_str(r#"{"op":"hello","search":"Find","hints":[["g","lazygit"]]}"#)
                 .unwrap();
         assert!(matches!(hello, FromProvider::Hello { hints, .. } if hints[0].0 == "g"));
-        let look = Look::parse("bold bright_magenta");
+        let look = Look::parse("bold bright_magenta", &Theme::default());
         assert!(look.bold && look.color == Some(0xF27AF2));
     }
 }
