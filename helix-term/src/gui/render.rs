@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
+use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc, time::Instant};
 
 use anyhow::{anyhow, Result};
 use cosmic_text::{
@@ -361,22 +361,46 @@ impl Glyphs {
             .take(usize::from(dimensions.height))
             .enumerate()
         {
-            let mut col = 0;
-            while col < cells.len().min(usize::from(dimensions.width)) {
-                let cell = &cells[col];
-                let span = cell.width().max(1).min(cells.len() - col);
-                let x = col as u32 * grid.cell_width;
-                let y = row as u32 * grid.cell_height;
-                let width = span as u32 * grid.cell_width;
-                let (fg, bg) = cell_colors(cell, COLORS);
-                self.draw_cell(
-                    &mut canvas,
-                    cell,
-                    CellRect::new(x, y, width, grid.cell_height),
-                    fg,
-                    bg,
+            let cells = &cells[..cells.len().min(usize::from(dimensions.width))];
+            let y = row as u32 * grid.cell_height;
+            // Fill the whole row first so a neighboring cell's background
+            // cannot erase the ink of a slanted glyph.
+            for (col, span, cell) in row_cells(cells) {
+                let (_, bg) = cell_colors(cell, COLORS);
+                if bg != background {
+                    canvas.fill(
+                        col as u32 * grid.cell_width,
+                        y,
+                        span as u32 * grid.cell_width,
+                        grid.cell_height,
+                        bg,
+                    );
+                }
+            }
+
+            let mut previous = None;
+            for (col, span, cell) in row_cells(cells) {
+                let bounds = CellRect::new(
+                    col as u32 * grid.cell_width,
+                    y,
+                    span as u32 * grid.cell_width,
+                    grid.cell_height,
                 );
-                col += span;
+                let (fg, bg) = cell_colors(cell, COLORS);
+                let mut ink = bounds.columns();
+                if cell.modifier.contains(Modifier::ITALIC) {
+                    if previous.is_some_and(|neighbor| can_overhang(neighbor, bg)) {
+                        ink.start -= grid.cell_width as i32;
+                    }
+                    if cells
+                        .get(col + span)
+                        .is_some_and(|neighbor| can_overhang(neighbor, bg))
+                    {
+                        ink.end += grid.cell_width as i32;
+                    }
+                }
+                self.draw_text(&mut canvas, cell, bounds, fg, ink);
+                previous = Some(cell);
             }
         }
     }
@@ -430,26 +454,23 @@ impl Glyphs {
                 if moving || x < 0 || y < 0 {
                     canvas.overlay(x, y, width, height, cursor_bg, 190);
                 } else {
-                    self.draw_cell(
-                        canvas,
-                        &styled,
-                        CellRect::new(x as u32, y as u32, width, height),
-                        cursor_fg,
-                        cursor_bg,
-                    );
+                    let bounds = CellRect::new(x as u32, y as u32, width, height);
+                    canvas.fill(bounds.x, bounds.y, width, height, cursor_bg);
+                    let ink = bounds.columns();
+                    self.draw_text(canvas, &styled, bounds, cursor_fg, ink);
                 }
             }
             CursorKind::Hidden => (),
         }
     }
 
-    fn draw_cell(
+    fn draw_text(
         &mut self,
         canvas: &mut Canvas<'_>,
         cell: &Cell,
         bounds: CellRect,
         fg: u32,
-        bg: u32,
+        ink: Range<i32>,
     ) {
         let CellRect {
             x,
@@ -457,7 +478,6 @@ impl Glyphs {
             width,
             height,
         } = bounds;
-        canvas.fill(x, y, width, height, bg);
         if cell.modifier.contains(Modifier::HIDDEN) {
             return;
         }
@@ -490,10 +510,10 @@ impl Glyphs {
                     glyph.cache_key,
                     color,
                     |dx, dy, color| {
-                        let gx = glyph.x + dx;
+                        let gx = x as i32 + glyph.x + dx;
                         let gy = glyph.y + dy;
-                        if gx >= 0 && gy >= 0 && (gx as u32) < width && (gy as u32) < height {
-                            canvas.blend(x + gx as u32, y + gy as u32, color);
+                        if ink.contains(&gx) && (0..height as i32).contains(&gy) {
+                            canvas.blend(gx as u32, y + gy as u32, color);
                         }
                     },
                 );
@@ -501,6 +521,27 @@ impl Glyphs {
         }
         canvas.decorate(cell, x, y, width, height, fg);
     }
+}
+
+fn row_cells(cells: &[Cell]) -> impl Iterator<Item = (usize, usize, &Cell)> {
+    let mut col = 0;
+    std::iter::from_fn(move || {
+        let cell = cells.get(col)?;
+        let span = cell.width().max(1).min(cells.len() - col);
+        let item = (col, span, cell);
+        col += span;
+        Some(item)
+    })
+}
+
+// Keep overhang within slanted text and whitespace on the same background.
+// This keeps ink off upright cell boundaries such as split dividers.
+fn can_overhang(neighbor: &Cell, background: u32) -> bool {
+    !neighbor.modifier.contains(Modifier::HIDDEN)
+        && (neighbor.modifier.contains(Modifier::ITALIC)
+            || neighbor.symbol.is_empty()
+            || neighbor.symbol.as_str() == " ")
+        && cell_colors(neighbor, COLORS).1 == background
 }
 
 struct CellRect {
@@ -518,6 +559,10 @@ impl CellRect {
             width,
             height,
         }
+    }
+
+    fn columns(&self) -> Range<i32> {
+        self.x as i32..(self.x + self.width) as i32
     }
 }
 
