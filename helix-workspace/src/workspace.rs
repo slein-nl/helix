@@ -206,6 +206,19 @@ pub struct Workspace {
     /// Wheel movement not yet sent to a program that reads the mouse, by
     /// pane (see `wheel_step`).
     wheel: Rc<RefCell<HashMap<PaneId, Rc<Cell<f32>>>>>,
+    /// Where the session bar is scrolled to, when its cards overflow.
+    bar_scroll: ScrollHandle,
+    /// The tab whose card was last scrolled into view.
+    bar_revealed: Cell<Option<u64>>,
+    /// The repo strip under the window buttons: its scroll, and the member
+    /// last scrolled into view.
+    strip_scroll: ScrollHandle,
+    strip_revealed: Cell<Option<PaneId>>,
+    /// When each stack member (by its first pane) was last shown, for the
+    /// stack picker's order; and each stack's shown member, to notice changes.
+    shown_at: HashMap<PaneId, u64>,
+    shown_now: HashMap<(u64, String), PaneId>,
+    shown_clock: u64,
     _requests: Task<()>,
 }
 
@@ -269,6 +282,13 @@ impl Workspace {
             session: startup.session,
             saving: None,
             wheel: Rc::default(),
+            bar_scroll: ScrollHandle::new(),
+            bar_revealed: Cell::new(None),
+            strip_scroll: ScrollHandle::new(),
+            strip_revealed: Cell::new(None),
+            shown_at: HashMap::new(),
+            shown_now: HashMap::new(),
+            shown_clock: 0,
             _requests,
         };
         let restored = startup
@@ -584,6 +604,24 @@ impl Workspace {
         self.active_index().map(|i| self.tabs[i].focused)
     }
 
+    /// Note which member each stack shows now, stamping the ones that just
+    /// came into view.
+    fn note_shown(&mut self) {
+        for tab in &self.tabs {
+            for (name, members, current) in tab.root.stacks() {
+                let Some(&pane) = members.get(current).and_then(|m| m.first()) else {
+                    continue;
+                };
+                let key = (tab.id, name);
+                if self.shown_now.get(&key) != Some(&pane) {
+                    self.shown_clock += 1;
+                    self.shown_at.insert(pane, self.shown_clock);
+                    self.shown_now.insert(key, pane);
+                }
+            }
+        }
+    }
+
     /// Tab indices in session-bar order: most recent first.
     fn bar_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
@@ -676,6 +714,7 @@ impl Workspace {
             cx.quit();
             return;
         }
+        self.note_shown();
         if self.active_index().is_none() {
             let first = self.bar_order()[0];
             self.activate_tab(first);
@@ -1081,7 +1120,13 @@ impl Workspace {
                         .find(|s| Some(&s.0) == name.as_ref())
                         .or(stacks.first());
                     if let Some((_, members, _)) = stack {
-                        for member in members {
+                        // Most recently shown first, as Alt+Tab orders windows;
+                        // members never shown keep their order, after those.
+                        let mut members = members.clone();
+                        members.sort_by_key(|m| {
+                            std::cmp::Reverse(m.first().and_then(|p| self.shown_at.get(p)).copied().unwrap_or(0))
+                        });
+                        for member in &members {
                             items.push(self.member_label(member, cx));
                             picker.choices.push(Choice::Member(member[0]));
                         }
@@ -1617,10 +1662,16 @@ impl Workspace {
             .items_center()
             .gap(px(4.))
             .px(px(6.))
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.bar_scroll);
         for (position, index) in self.bar_order().into_iter().enumerate() {
             let tab = &self.tabs[index];
             let active = Some(tab.id) == self.active;
+            // A newly active card comes into view, whichever way it was chosen.
+            if active && self.bar_revealed.get() != Some(tab.id) {
+                self.bar_revealed.set(Some(tab.id));
+                self.bar_scroll.scroll_to_item(position);
+            }
             let (heading, detail) = self.card_text(tab, cx);
             let status = self.status(tab, cx);
             let id = tab.id;
@@ -1727,24 +1778,42 @@ impl Workspace {
             .h(px(TITLEBAR_HEIGHT))
             .bg(rgb(self.settings.theme.color("bar")))
             .when(custom, |d| d.window_control_area(WindowControlArea::Drag))
-            .child(self.render_bar(cx))
+            .child(self.render_bar_area(cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_end()
                     .flex_shrink_0()
-                    .max_w(px(640.))
+                    .max_w(px(STATUS_MAX_WIDTH))
                     .when(custom, |d| d.child(render_window_buttons(window, &self.settings.theme)))
                     .when(!custom, |d| d.justify_center().h_full())
                     .children(self.render_status(cx)),
             )
     }
 
-    /// The active tab's stacks, the shown member in brackets, and any notice.
-    fn render_status(&self, cx: &App) -> Option<impl IntoElement> {
+    /// The session bar, scrolled sideways by the wheel when its cards
+    /// overflow. The cards block the mouse (so the title bar's drag area
+    /// under them doesn't take their clicks), which keeps the wheel from the
+    /// bar's own scrolling; a listener over the whole area handles it instead.
+    fn render_bar_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll = self.bar_scroll.clone();
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .relative()
+            .child(self.render_bar(cx))
+            .child(wheel_scroller(scroll))
+    }
+
+    /// The active tab's stacks, each member clickable and the shown one
+    /// marked, in a strip that scrolls sideways (the wheel too) and keeps the
+    /// shown member in view; and any notice, before it.
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let theme = &self.settings.theme;
-        let stacks: Vec<String> = self
+        let stacks: Vec<(Vec<Vec<PaneId>>, usize)> = self
             .active_index()
             .map(|i| {
                 self.tabs[i]
@@ -1752,34 +1821,76 @@ impl Workspace {
                     .stacks()
                     .into_iter()
                     .filter(|(_, members, _)| members.len() > 1)
-                    .map(|(_, members, current)| {
-                        members
-                            .iter()
-                            .enumerate()
-                            .map(|(i, m)| {
-                                let label = self.member_label(m, cx);
-                                if i == current { format!("[{label}]") } else { label }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("  ")
-                    })
+                    .map(|(_, members, current)| (members, current))
                     .collect()
             })
             .unwrap_or_default();
         if stacks.is_empty() && self.notice.is_none() {
             return None;
         }
+        let mut strip = div()
+            .id("stack-strip")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.strip_scroll);
+        let mut child = 0;
+        for (n, (members, current)) in stacks.iter().enumerate() {
+            if n > 0 {
+                strip = strip.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .text_color(rgb(theme.color("dim")))
+                        .child("|"),
+                );
+                child += 1;
+            }
+            for (i, member) in members.iter().enumerate() {
+                let Some(&pane) = member.first() else { continue };
+                let shown = i == *current;
+                // A newly shown member comes into view.
+                if shown && n == 0 && self.strip_revealed.get() != Some(pane) {
+                    self.strip_revealed.set(Some(pane));
+                    self.strip_scroll.scroll_to_item(child);
+                }
+                strip = strip.child(
+                    div()
+                        .id(("stack-member", pane))
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .rounded(px(3.))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .occlude()
+                        .text_color(rgb(theme.color(if shown { "text-active" } else { "text" })))
+                        .when(shown, |d| d.bg(rgb(theme.color("card-active"))))
+                        .hover(|d| d.bg(rgb(theme.color("card"))))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let _ = this.stack(pane, None, StackOp::Show, 0, window, cx);
+                        }))
+                        .child(self.member_label(member, cx)),
+                );
+                child += 1;
+            }
+        }
         Some(
             div()
                 .flex()
                 .flex_row()
+                .items_center()
                 .max_w_full()
-                .px(px(10.))
+                .min_w(px(0.))
+                .px(px(6.))
                 .gap(px(12.))
                 .font_family(theme.ui_font_family.clone())
                 .text_size(px(12.))
                 .children(self.notice.clone().map(|notice| {
                     div()
+                        .flex_shrink(1.)
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1787,13 +1898,19 @@ impl Workspace {
                         .text_color(rgb(theme.color("error")))
                         .child(notice)
                 }))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(theme.color("text")))
-                        .whitespace_nowrap()
-                        .child(stacks.join("   |   ")),
-                ),
+                .when(!stacks.is_empty(), |d| {
+                    d.child(
+                        // The members block the mouse (the title bar drags
+                        // under them), so the wheel is taken over the area.
+                        div()
+                            .flex_shrink(1.)
+                            .min_w(px(0.))
+                            .h(px(STRIP_HEIGHT))
+                            .relative()
+                            .child(strip)
+                            .child(wheel_scroller(self.strip_scroll.clone())),
+                    )
+                }),
         )
     }
 
@@ -2076,6 +2193,44 @@ fn wheel_lines() -> f32 {
     3.
 }
 
+/// Scrolls `scroll` sideways with the wheel anywhere over the element it is
+/// laid over (absolutely, filling it): sideways input as it is, else the wheel
+/// turned sideways. For strips whose items block the mouse.
+fn wheel_scroller(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(BAR_SCROLL_LINE));
+                let step = if delta.x.is_zero() { delta.y } else { delta.x };
+                let mut offset = scroll.offset();
+                let max = scroll.max_offset().x;
+                offset.x = (offset.x + step).clamp(-max, px(0.));
+                if offset != scroll.offset() {
+                    scroll.set_offset(offset);
+                    window.refresh();
+                }
+                cx.stop_propagation();
+            });
+        },
+    )
+    // Pinned to the corner: an absolute element without insets sits where
+    // it would have flowed, which in a block container is below the strip.
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// How far one wheel line scrolls a strip (a notch is three).
+const BAR_SCROLL_LINE: f32 = 40.;
+/// The repo strip's height, under the window buttons.
+const STRIP_HEIGHT: f32 = 20.;
+/// The widest the window buttons' column (and the strip under them) gets.
+const STATUS_MAX_WIDTH: f32 = 520.;
 /// The title bar, as tall as the session cards.
 const TITLEBAR_HEIGHT: f32 = 52.;
 /// The window buttons, at the top of the title bar's right end.
