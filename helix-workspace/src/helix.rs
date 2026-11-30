@@ -38,6 +38,18 @@ enum FromEditor {
     Exited(Option<i32>, String),
 }
 
+/// Keys the window binds for itself that Helix needs: the window root
+/// binds Tab and Shift+Tab to move focus between elements, and Ctrl+C to
+/// copy. Unbound in the pane's own context, they reach Helix as keys.
+pub fn init(cx: &mut App) {
+    let pane = Some("HelixPane");
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, pane),
+        KeyBinding::new("shift-tab", NoAction, pane),
+        KeyBinding::new("ctrl-c", NoAction, pane),
+    ]);
+}
+
 pub struct HelixPane {
     focus: FocusHandle,
     input: mpsc::Sender<proto::Input>,

@@ -158,6 +158,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             gpui_cn::init(cx);
             cx.bind_keys(default_key_bindings());
             panel::init(cx);
+            helix::init(cx);
             let socket_on_close = socket.clone();
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
