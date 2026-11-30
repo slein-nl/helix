@@ -115,7 +115,7 @@ foreach ($f in $files)
             $i = 1
             while (Test-Path (Join-Path $Destination "$([IO.Path]::GetFileNameWithoutExtension($name)).old$i$([IO.Path]::GetExtension($name))")) { $i++ }
             Rename-Item $target "$([IO.Path]::GetFileNameWithoutExtension($name)).old$i$([IO.Path]::GetExtension($name))"
-            Write-Output "$name is running; the new copy applies when it restarts"
+            Write-Output "$name is in use; the new copy applies once the programs using it restart"
         }
     }
     Copy-Item $f.From $target

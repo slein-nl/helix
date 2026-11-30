@@ -1,7 +1,7 @@
 //! Tabs of split and stacked terminal panes, parked panes, the session
 //! bar, pickers, key bindings and the control requests that drive them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -203,6 +203,9 @@ pub struct Workspace {
     session: Option<PathBuf>,
     /// The pending save, which a newer change replaces.
     saving: Option<Task<()>>,
+    /// Wheel movement not yet sent to a program that reads the mouse, by
+    /// pane (see `wheel_step`).
+    wheel: Rc<RefCell<HashMap<PaneId, Rc<Cell<f32>>>>>,
     _requests: Task<()>,
 }
 
@@ -265,6 +268,7 @@ impl Workspace {
             drag: None,
             session: startup.session,
             saving: None,
+            wheel: Rc::default(),
             _requests,
         };
         let restored = startup
@@ -1812,11 +1816,51 @@ impl Workspace {
                 } else {
                     "background"
                 });
+                // Registered before the terminal's own wheel handler, so it
+                // sees each wheel event first.
+                let wheel = match &pane.view {
+                    PaneView::Terminal(terminal) => {
+                        let terminal = terminal.downgrade();
+                        let pending = self.wheel.borrow_mut().entry(*id).or_default().clone();
+                        let line = px(self.settings.theme.font_size * 96. / 72. * 1.2);
+                        Some(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                                        if phase != DispatchPhase::Capture
+                                            || !bounds.contains(&event.position)
+                                            || event.modifiers.shift
+                                        {
+                                            return;
+                                        }
+                                        let reports_mouse = terminal
+                                            .upgrade()
+                                            .is_some_and(|t| t.read(cx).frame().modes.mouse_reporting);
+                                        if !reports_mouse {
+                                            pending.set(0.);
+                                            return;
+                                        }
+                                        let lines = event.delta.pixel_delta(line).y / line;
+                                        if !wheel_step(&pending, lines, wheel_lines()) {
+                                            cx.stop_propagation();
+                                        }
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                    }
+                    PaneView::Helix(_) => None,
+                };
                 div()
                     .size_full()
+                    .relative()
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(border))
+                    .children(wheel)
                     .child(
                         pane.view
                             .any_view()
@@ -1987,6 +2031,51 @@ fn render_window_buttons(window: &Window, theme: &Theme) -> impl IntoElement {
         .child(button("close", '\u{E8BB}', WindowControlArea::Close))
 }
 
+/// Whether a wheel event of `lines` goes on to a program that reads the
+/// mouse. The terminal sends such a program one scroll per wheel event,
+/// whatever its size, so a touchpad's or high-resolution wheel's many small
+/// events would each scroll a whole step. Movement is collected instead,
+/// and one event goes through per notch's worth (`notch` lines), as an
+/// ordinary wheel sends it. A change of direction starts over.
+fn wheel_step(pending: &Cell<f32>, lines: f32, notch: f32) -> bool {
+    if lines == 0. {
+        return false;
+    }
+    let mut total = pending.get();
+    if total != 0. && total.signum() != lines.signum() {
+        total = 0.;
+    }
+    total += lines;
+    let through = total.abs() + 1e-3 >= notch;
+    if through {
+        total -= notch * total.signum();
+    }
+    pending.set(total);
+    through
+}
+
+/// Lines one wheel notch scrolls, from the system setting (3 by default).
+fn wheel_lines() -> f32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, ini: u32) -> i32;
+        }
+        const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+        let mut lines: u32 = 3;
+        // SAFETY: the value points at a u32, as this action asks.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&mut lines as *mut u32).cast(), 0)
+        };
+        // u32::MAX means "a page"; one step is enough of a notch there.
+        if ok != 0 && lines > 0 && lines != u32::MAX {
+            return lines as f32;
+        }
+    }
+    3.
+}
+
 /// The title bar, as tall as the session cards.
 const TITLEBAR_HEIGHT: f32 = 52.;
 /// The window buttons, at the top of the title bar's right end.
@@ -2100,5 +2189,27 @@ impl Render for Workspace {
                     })),
             )
             .children(picker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn wheel_steps_once_per_notch() {
+        let pending = Cell::new(0.);
+        // An ordinary notch goes straight through.
+        assert!(wheel_step(&pending, 3., 3.));
+        assert_eq!(pending.get(), 0.);
+        // A touchpad's quarter notches: one in four goes through.
+        let through: Vec<bool> = (0..8).map(|_| wheel_step(&pending, 0.75, 3.)).collect();
+        assert_eq!(through, [false, false, false, true, false, false, false, true]);
+        // Turning back starts over.
+        assert!(!wheel_step(&pending, 2., 3.));
+        assert!(!wheel_step(&pending, -2., 3.));
+        assert!(wheel_step(&pending, -1., 3.));
     }
 }
