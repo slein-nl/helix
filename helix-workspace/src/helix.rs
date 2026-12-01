@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeMap,
+    rc::Rc,
     io::{BufReader, BufWriter, Read as _},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -60,7 +61,6 @@ pub struct HelixPane {
     title: SharedString,
     /// The frame on screen, and the one before it for rows a scroll moves out.
     frame: Option<proto::Frame>,
-    outgoing: Option<proto::Frame>,
     animation: Animation,
     look: Look,
     /// The window's appearance, which the editor's `[gui]` font refines.
@@ -165,7 +165,6 @@ impl HelixPane {
             status,
             title: launch.title.into(),
             frame: None,
-            outgoing: None,
             animation: Animation::default(),
             look,
             appearance: appearance.clone(),
@@ -190,9 +189,8 @@ impl HelixPane {
                     height: f32::from(self.look.cell.height),
                 };
                 if let Some(previous) = self.frame.take() {
-                    if self.animation.retarget(&previous, &frame, grid, Instant::now()) {
-                        self.outgoing = Some(previous);
-                    }
+                    self.animation
+                        .retarget(&Rc::new(previous), &frame, grid, Instant::now());
                 }
                 self.frame = Some(frame);
             }
@@ -466,26 +464,37 @@ impl HelixPane {
                 painter.row(frame, y, 0..frame.width, painter.row_top(y), window, cx);
             }
             // Views that are scrolling: their rows slide, and the rows that
-            // left them come from the previous frame.
+            // left them come from the frames before, each where it was when
+            // it was replaced. Oldest first and the current frame last, every
+            // row over its own background, so a newer frame covers an older
+            // one wherever both reach: what shows is what was shown, moved.
             for motion in &self.animation.scrolls {
                 let area = painter.area_bounds(motion.area);
                 window.paint_quad(fill(area, palette.background));
                 window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                     let columns = motion.area.x..motion.area.x + motion.area.width;
-                    for y in motion.area.y..motion.area.y + motion.area.height {
-                        let top = painter.row_top(y) + px(motion.offset);
-                        painter.row(frame, y, columns.clone(), top, window, cx);
-                        if let Some(outgoing) = &self.outgoing {
-                            let top = top - px(motion.travel);
-                            painter.row(outgoing, y, columns.clone(), top, window, cx);
+                    let layers = motion
+                        .history
+                        .iter()
+                        .map(|(frame, travel)| (frame.as_ref(), *travel))
+                        .chain(std::iter::once((frame, 0.)));
+                    for (layer, travel) in layers {
+                        for y in motion.area.y..motion.area.y + motion.area.height {
+                            let top = painter.row_top(y) + px(motion.offset - travel);
+                            let band = Bounds::new(
+                                point(area.origin.x, top),
+                                size(area.size.width, look.cell.height),
+                            );
+                            if band.bottom() <= area.top() || band.top() >= area.bottom() {
+                                continue;
+                            }
+                            window.paint_quad(fill(band, palette.background));
+                            painter.row(layer, y, columns.clone(), top, window, cx);
                         }
                     }
                 });
             }
         });
-        if self.animation.scrolls.is_empty() {
-            self.outgoing = None;
-        }
 
         // The compositor cursor: the prompt's, or the only one when the
         // editor sent no layout. While searching, the document cursor
@@ -1053,6 +1062,10 @@ struct ScrollMotion {
     travel: f32,
     offset: f32,
     started: Instant,
+    /// Earlier frames whose rows are still sliding out, oldest first, each
+    /// with how far the view has moved since it: drawn `offset - travel`
+    /// from its rows' places.
+    history: Vec<(Rc<proto::Frame>, f32)>,
 }
 
 #[derive(Default)]
@@ -1069,7 +1082,7 @@ impl Animation {
 
     /// Start motions from `from` to `to`. Returns whether a new scroll began,
     /// so the caller keeps `from` for the rows that leave.
-    fn retarget(&mut self, from: &proto::Frame, to: &proto::Frame, grid: Grid, now: Instant) -> bool {
+    fn retarget(&mut self, from: &Rc<proto::Frame>, to: &proto::Frame, grid: Grid, now: Instant) -> bool {
         let (Some(old), Some(new)) = (&from.layout, &to.layout) else {
             self.stop();
             return false;
@@ -1093,12 +1106,23 @@ impl Animation {
         if new_scroll {
             let existing = std::mem::take(&mut self.scrolls);
             for (pane, area, delta) in keep.drain(..) {
-                let remaining = existing
-                    .iter()
-                    .find(|m| m.pane == pane)
-                    .map_or(0., |m| m.offset);
+                let previous = existing.iter().find(|m| m.pane == pane);
+                let remaining = previous.map_or(0., |m| m.offset);
                 let height = f32::from(area.height) * grid.height;
                 let travel = (remaining + delta).clamp(-height, height);
+                // `from` was shown `remaining` from its place, and the frames
+                // before it as the previous motion drew them: all of them have
+                // now moved `delta` further.
+                let mut history: Vec<(Rc<proto::Frame>, f32)> = previous
+                    .map(|m| m.history.iter().map(|(f, t)| (f.clone(), t + delta)).collect())
+                    .unwrap_or_default();
+                history.push((from.clone(), delta));
+                // Keep only frames that can still show: some offset between
+                // `travel` and 0 brings them within the view.
+                history.retain(|(_, t)| {
+                    let (near, far) = (travel - t, -t);
+                    !((near >= height && far >= height) || (near <= -height && far <= -height))
+                });
                 if travel != 0. {
                     self.scrolls.push(ScrollMotion {
                         pane,
@@ -1106,6 +1130,7 @@ impl Animation {
                         travel,
                         offset: travel,
                         started: now,
+                        history,
                     });
                 }
             }
@@ -1351,11 +1376,58 @@ mod tests {
         assert_eq!(animation.cursor(&from, grid, now), Some((0., 20.)));
         // One row further down the document, cursor two rows down.
         let to = frame(10, 3);
+        let from = Rc::new(from);
         assert!(animation.retarget(&from, &to, grid, now));
         assert_eq!(animation.scrolls[0].travel, 20.);
+        assert_eq!(animation.scrolls[0].history.len(), 1);
+        assert_eq!(animation.scrolls[0].history[0].1, 20.);
         let halfway = animation.cursor(&to, grid, now + CURSOR_TIME / 2).unwrap();
         assert!(halfway.1 > 20. && halfway.1 < 80.);
         animation.tick(now + SCROLL_TIME);
         assert!(animation.scrolls.is_empty());
+    }
+
+    /// A wheel notch arriving mid-scroll keeps the frame it replaces where
+    /// it was shown, and the one before that further along.
+    #[test]
+    fn chained_scrolls_keep_what_was_shown() {
+        let pane = |anchor: u64| proto::Pane {
+            id: 1,
+            document: 1,
+            version: 0,
+            area: proto::Area { x: 0, y: 0, width: 10, height: 10 },
+            anchor,
+            vertical_offset: 0,
+            horizontal_offset: 0,
+            anchor_line: 0,
+            rows: (0..10).map(|r| Some(anchor + r * 10)).collect(),
+        };
+        let frame = |anchor: u64| proto::Frame {
+            layout: Some(proto::Layout {
+                focused: 1,
+                cursor: None,
+                panes: vec![pane(anchor)],
+                prompt_top: None,
+            }),
+            ..proto::Frame::default()
+        };
+        let grid = Grid { width: 10., height: 20. };
+        let now = Instant::now();
+        let mut animation = Animation::default();
+        // Three rows down, then three more while that is a third done.
+        let first = Rc::new(frame(0));
+        assert!(animation.retarget(&first, &frame(30), grid, now));
+        let later = now + SCROLL_TIME / 3;
+        animation.tick(later);
+        let remaining = animation.scrolls[0].offset;
+        assert!(remaining > 0. && remaining < 60.);
+        let second = Rc::new(frame(30));
+        assert!(animation.retarget(&second, &frame(60), grid, later));
+        let motion = &animation.scrolls[0];
+        assert_eq!(motion.travel, remaining + 60.);
+        // The second frame starts where it was shown (`remaining` from its
+        // place); the first, 60 further.
+        let starts: Vec<f32> = motion.history.iter().map(|(_, t)| motion.offset - t).collect();
+        assert_eq!(starts, vec![remaining - 60., remaining]);
     }
 }
