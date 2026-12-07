@@ -191,10 +191,13 @@ pub struct Workspace {
     panels: HashMap<Vec<String>, (Entity<Panel>, Subscription)>,
     /// The panel shown over the panes.
     panel: Option<Entity<Panel>>,
+    /// Whether one is: for wheel handlers of the panes under it.
+    panel_shown: Rc<Cell<bool>>,
     /// Focus the active pane at the next render, once a picker has gone.
     refocus: bool,
-    /// A problem to show on the status line until the next one.
+    /// A problem to show on the status line for a while.
     notice: Option<String>,
+    _notice: Option<Task<()>>,
     /// Where each split of the active tab was laid out, by its path from
     /// the root, for turning a divider drag into a ratio.
     split_bounds: Rc<RefCell<HashMap<Vec<bool>, Bounds<Pixels>>>>,
@@ -275,8 +278,10 @@ impl Workspace {
             picker: None,
             panels: HashMap::new(),
             panel: None,
+            panel_shown: Rc::default(),
             refocus: false,
-            notice,
+            notice: None,
+            _notice: None,
             split_bounds: Rc::default(),
             drag: None,
             session: startup.session,
@@ -298,8 +303,26 @@ impl Workspace {
             let pane = this.spawn(startup.cwd, startup.argv, window, cx);
             this.add_tab(pane);
         }
+        if let Some(notice) = notice {
+            this.show_notice(notice, cx);
+        }
         this.changed(true, window, cx);
         this
+    }
+
+    /// Show a problem on the status line, cleared after ten seconds.
+    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text);
+        self._notice = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(10))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     // ---------- session ----------
@@ -814,7 +837,7 @@ impl Workspace {
         cx.stop_propagation();
         match action {
             KeyAction::Builtin(builtin) => self.builtin(builtin, window, cx),
-            KeyAction::Run(argv) => self.run(argv),
+            KeyAction::Run(argv) => self.run(argv, cx),
             KeyAction::Pick(pick) => self.open_picker(pick, window, cx),
             KeyAction::Panel(argv) => self.toggle_panel(argv, window, cx),
         }
@@ -843,11 +866,13 @@ impl Workspace {
             return;
         }
         self.panel = Some(panel.clone());
+        self.panel_shown.set(true);
         panel.update(cx, |panel, cx| panel.open(window, cx));
         cx.notify();
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_shown.set(false);
         if self.panel.take().is_some() {
             self.refocus = true;
             cx.notify();
@@ -1047,7 +1072,7 @@ impl Workspace {
 
     /// Start a program for a binding or a picked item, with the window's
     /// socket and the focused pane in its environment.
-    fn run(&mut self, argv: Vec<String>) {
+    fn run(&mut self, argv: Vec<String>, cx: &mut Context<Self>) {
         let Some((program, args)) = argv.split_first() else {
             return;
         };
@@ -1060,7 +1085,7 @@ impl Workspace {
             Ok(mut child) => {
                 std::thread::spawn(move || child.wait());
             }
-            Err(e) => self.notice = Some(format!("{program}: {e}")),
+            Err(e) => self.show_notice(format!("{program}: {e}"), cx),
         }
     }
 
@@ -1180,7 +1205,7 @@ impl Workspace {
             Ok(item @ Value::Object(_)) => vec![item],
             Ok(_) => Vec::new(),
             Err(e) => {
-                self.notice = Some(format!("picker: {e}"));
+                self.show_notice(format!("picker: {e}"), cx);
                 self.picker = None;
                 self.refocus = true;
                 cx.notify();
@@ -1232,7 +1257,7 @@ impl Workspace {
         };
         match choice {
             Choice::Run(argv) => {
-                self.run(argv);
+                self.run(argv, cx);
                 cx.notify();
             }
             Choice::Tab(id) => {
@@ -1939,6 +1964,7 @@ impl Workspace {
                     PaneView::Terminal(terminal) => {
                         let terminal = terminal.downgrade();
                         let pending = self.wheel.borrow_mut().entry(*id).or_default().clone();
+                        let covered = self.panel_shown.clone();
                         let line = px(self.settings.theme.font_size * 96. / 72. * 1.2);
                         Some(
                             canvas(
@@ -1948,6 +1974,8 @@ impl Workspace {
                                         if phase != DispatchPhase::Capture
                                             || !bounds.contains(&event.position)
                                             || event.modifiers.shift
+                                            // The wheel is the panel's then.
+                                            || covered.get()
                                         {
                                             return;
                                         }
@@ -2340,7 +2368,10 @@ impl Render for Workspace {
                     .overflow_hidden()
                     .child(body)
                     .children(self.panel.clone().map(|panel| {
-                        div().absolute().inset_0().child(panel)
+                        // Blocks the mouse for the panes under it: a click
+                        // there would otherwise focus a pane, and keys would
+                        // go to it unseen.
+                        div().absolute().inset_0().occlude().child(panel)
                     })),
             )
             .children(picker)

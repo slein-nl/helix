@@ -256,12 +256,13 @@ impl Panel {
     }
 
     /// Show: start the provider if it is not running, and ask for news.
+    /// Opens with the search box focused; Down or Enter moves to the list.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.provider.is_none() {
             self.start(window, cx);
         }
         self.refresh(cx);
-        self.focus_list(window, cx);
+        self.search.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
