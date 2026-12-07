@@ -205,6 +205,15 @@ fn command(options: &LocalTerminalOptions, resources: &Path, terminfo: &Path) ->
     cmd
 }
 
+/// What the thread that owns the pseudoconsole is asked to do.
+#[cfg(windows)]
+enum Conpty {
+    Resize(PtySize),
+    /// The program exited: close the pseudoconsole so the reader sees the
+    /// end of the output, which is how the engine learns of the exit.
+    Close,
+}
+
 struct Handle {
     #[cfg(unix)]
     io: crate::terminal::pty_io::PollIo,
@@ -215,7 +224,7 @@ struct Handle {
     /// Sends sizes to the thread that owns the pseudoconsole, since a
     /// ConPTY resize can block, as herdr does.
     #[cfg(windows)]
-    resizer: Mutex<std::sync::mpsc::Sender<PtySize>>,
+    resizer: Mutex<std::sync::mpsc::Sender<Conpty>>,
     /// The job the program and everything it starts run in.
     #[cfg(windows)]
     job: Option<crate::terminal::process_windows::Job>,
@@ -248,7 +257,7 @@ impl ByteHandle for Handle {
         self.resizer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send(size(viewport))
+            .send(Conpty::Resize(size(viewport)))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
@@ -415,19 +424,29 @@ impl ByteSource for LocalPty {
         };
         #[cfg(windows)]
         let resizer = {
-            let (tx, rx) = std::sync::mpsc::channel::<PtySize>();
+            let (tx, rx) = std::sync::mpsc::channel::<Conpty>();
             let master = pty.master;
             std::thread::Builder::new()
                 .name("gpui-cn-pty-resize".to_owned())
                 .spawn(move || {
-                    while let Ok(mut size) = rx.recv() {
+                    'run: while let Ok(Conpty::Resize(mut size)) = rx.recv() {
                         // Only the latest size matters.
                         while let Ok(next) = rx.try_recv() {
-                            size = next;
+                            match next {
+                                Conpty::Resize(next) => size = next,
+                                Conpty::Close => break 'run,
+                            }
                         }
                         let _ = master.resize(size);
                     }
+                    drop(master);
                 })?;
+            if let Some(pid) = child.process_id() {
+                let close = tx.clone();
+                crate::terminal::process_windows::on_exit(pid, move || {
+                    let _ = close.send(Conpty::Close);
+                })?;
+            }
             Mutex::new(tx)
         };
         Ok(Box::new(Handle {

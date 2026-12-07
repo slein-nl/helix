@@ -24,7 +24,10 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
     QueryInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    WaitForSingleObject,
+};
 
 /// A handle that closes when dropped.
 struct Owned(HANDLE);
@@ -163,6 +166,36 @@ fn snapshot() -> Vec<Entry> {
 /// The foreground process of a terminal whose program is `root`: the
 /// program's newest descendant, which is what reads the keys in a shell
 /// that runs one command at a time, or the program itself.
+/// Calls `ended` on a new thread once process `pid` ends.
+///
+/// A ConPTY keeps its output pipe open after the program exits, until the
+/// pseudoconsole closes, so the reader never sees the end of the output
+/// and the exit would go unnoticed; `ended` closes the pseudoconsole.
+pub(crate) fn on_exit(pid: u32, ended: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    // SAFETY: plain call; a null handle is checked below.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // A raw handle is not Send; the thread takes it over as a number.
+    let raw = process as usize;
+    let spawned = std::thread::Builder::new()
+        .name("gpui-cn-pty-exit".to_owned())
+        .spawn(move || {
+            let process = Owned(raw as HANDLE);
+            // SAFETY: the handle is open until `process` drops after this.
+            unsafe { WaitForSingleObject(process.0, INFINITE) };
+            drop(process);
+            ended();
+        });
+    if let Err(error) = spawned {
+        // SAFETY: the thread never started, so the handle is still ours.
+        unsafe { CloseHandle(process) };
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(crate) fn foreground(root: u32) -> Option<Entry> {
     newest_descendant(root, &snapshot())
 }
