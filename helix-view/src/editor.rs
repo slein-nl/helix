@@ -1664,6 +1664,18 @@ impl Editor {
         Ok(())
     }
 
+    /// Forget the diagnostics of a language server that stopped: those of
+    /// open documents and those of files only it knew about.
+    pub fn clear_language_server_diagnostics(&mut self, server_id: LanguageServerId) {
+        for diags in self.diagnostics.values_mut() {
+            diags.retain(|(_, provider)| provider.language_server_id() != Some(server_id));
+        }
+        self.diagnostics.retain(|_, diags| !diags.is_empty());
+        for doc in self.documents_mut() {
+            doc.clear_diagnostics_for_language_server(server_id);
+        }
+    }
+
     #[inline]
     pub fn language_server_by_id(
         &self,

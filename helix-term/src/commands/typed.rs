@@ -1839,6 +1839,18 @@ fn lsp_restart(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> 
         valid
     };
 
+    // The servers being replaced. Their exit arrives once they are out of
+    // the registry and is ignored then, so their diagnostics go now: a
+    // diagnostic the new server never repeats would otherwise stay until
+    // the editor restarts.
+    let replaced: Vec<_> = cx
+        .editor
+        .language_servers
+        .iter_clients()
+        .filter(|client| language_servers.contains(&client.name()))
+        .map(|client| client.id())
+        .collect();
+
     let mut errors = Vec::new();
     for server in language_servers.iter() {
         match cx
@@ -1880,6 +1892,9 @@ fn lsp_restart(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> 
         })
         .collect();
 
+    for id in replaced {
+        cx.editor.clear_language_server_diagnostics(id);
+    }
     for document_id in document_ids_to_refresh {
         cx.editor.refresh_language_servers(document_id);
     }
@@ -1919,11 +1934,20 @@ fn lsp_stop(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> any
     };
 
     for ls_name in &language_servers {
+        let stopped: Vec<_> = cx
+            .editor
+            .language_servers
+            .iter_clients()
+            .filter(|client| client.name() == ls_name.as_str())
+            .map(|client| client.id())
+            .collect();
         cx.editor.language_servers.stop(ls_name);
+        for id in stopped {
+            cx.editor.clear_language_server_diagnostics(id);
+        }
 
         for doc in cx.editor.documents_mut() {
-            if let Some(client) = doc.remove_language_server_by_name(ls_name) {
-                doc.clear_diagnostics_for_language_server(client.id());
+            if doc.remove_language_server_by_name(ls_name).is_some() {
                 doc.reset_all_inlay_hints();
                 doc.inlay_hints_oudated = true;
             }
