@@ -2,6 +2,7 @@
 
 mod config;
 mod helix;
+mod ide;
 mod layout;
 mod panel;
 mod session;
@@ -141,7 +142,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     // window on the UI thread.
     let socket = socket_path(std::process::id());
     let (ask, requests) = async_channel::unbounded::<Ask>();
-    hx_workspace::serve(&socket, move |request| {
+    let requester: ide::Requester = std::sync::Arc::new(move |request| {
         let (reply, answer) = async_channel::bounded(1);
         if ask.send_blocking((request, reply)).is_err() {
             return Response::error("the window is closed");
@@ -149,7 +150,10 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         answer
             .recv_blocking()
             .unwrap_or_else(|_| Response::error("the window is closed"))
-    })?;
+    });
+    let serving = requester.clone();
+    hx_workspace::serve(&socket, move |request| serving(request))?;
+    ide::remove_stale_locks();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -191,6 +195,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                         startup,
                         config,
                         requests,
+                        requester,
                         window,
                         cx,
                     );

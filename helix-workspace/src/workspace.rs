@@ -20,7 +20,8 @@ use hx_workspace::{
 use serde_json::Value;
 
 use crate::config::{Builtin, Config, KeyAction, Pick, PickSource, fill};
-use crate::helix::{HelixLaunch, HelixPane};
+use crate::helix::{EditorChanged, HelixLaunch, HelixPane};
+use crate::ide;
 use crate::panel::{Panel, PanelEvent};
 use crate::session::{Saved, SavedPane, SavedTab};
 use crate::theme::{Cursor, Theme};
@@ -130,7 +131,7 @@ struct Pane {
     owner: Option<PaneId>,
     label: String,
     meta: BTreeMap<String, String>,
-    _events: Subscription,
+    _events: Vec<Subscription>,
 }
 
 #[derive(Default)]
@@ -222,6 +223,10 @@ pub struct Workspace {
     shown_at: HashMap<PaneId, u64>,
     shown_now: HashMap<(u64, String), PaneId>,
     shown_clock: u64,
+    /// Answers control requests from other threads, for the IDE servers.
+    requester: ide::Requester,
+    /// Each terminal pane's IDE server, which Claude Code connects to.
+    ide: HashMap<PaneId, ide::Server>,
     _requests: Task<()>,
 }
 
@@ -251,6 +256,7 @@ impl Workspace {
         startup: Startup,
         terminal_config: TerminalConfig,
         requests: async_channel::Receiver<Ask>,
+        requester: ide::Requester,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -294,6 +300,8 @@ impl Workspace {
             shown_at: HashMap::new(),
             shown_now: HashMap::new(),
             shown_clock: 0,
+            requester,
+            ide: HashMap::new(),
             _requests,
         };
         let restored = startup
@@ -480,6 +488,15 @@ impl Workspace {
         if let Some(path) = path_with_exe_dir() {
             options = options.with_env("PATH", path);
         }
+        match ide::Server::start(id, &cwd, self.requester.clone()) {
+            Ok(server) => {
+                for (name, value) in ide::env(&server) {
+                    options = options.with_env(name, value);
+                }
+                self.ide.insert(id, server);
+            }
+            Err(e) => self.show_notice(format!("no IDE connection for pane {id}: {e}"), cx),
+        }
         let argv = if argv.is_empty() {
             self.shell()
         } else {
@@ -570,8 +587,11 @@ impl Workspace {
             this.terminal_event(id, event, window, cx)
         };
         let _events = match &view {
-            PaneView::Terminal(t) => cx.subscribe_in(t, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
-            PaneView::Helix(h) => cx.subscribe_in(h, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
+            PaneView::Terminal(t) => vec![cx.subscribe_in(t, window, move |this, _, e, w, cx| on_event(this, e, w, cx))],
+            PaneView::Helix(h) => vec![
+                cx.subscribe_in(h, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
+                cx.subscribe(h, move |this, _, _: &EditorChanged, cx| this.editor_changed(id, cx)),
+            ],
         };
         self.panes.insert(
             id,
@@ -704,9 +724,29 @@ impl Workspace {
         }
     }
 
+    /// Tell the agents in the tab of Helix pane `editor` what it selects.
+    fn editor_changed(&mut self, editor: PaneId, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_of(editor) else {
+            return;
+        };
+        let Some(PaneView::Helix(helix)) = self.panes.get(&editor).map(|p| &p.view) else {
+            return;
+        };
+        let Some(state) = helix.read(cx).state().cloned() else {
+            return;
+        };
+        let info = editor_info(editor, state);
+        for pane in self.tabs[index].root.panes() {
+            if let Some(server) = self.ide.get(&pane) {
+                server.selection_changed(&info);
+            }
+        }
+    }
+
     /// Close `pane` and every pane it owns.
     fn close_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         self.detach(pane);
+        self.ide.remove(&pane);
         if let Some(closed) = self.panes.remove(&pane) {
             closed.view.close(cx);
         }
@@ -726,6 +766,7 @@ impl Workspace {
         for (_, pane) in std::mem::take(&mut self.panes) {
             pane.view.close(cx);
         }
+        self.ide.clear();
         let _ = std::fs::remove_file(&self.socket);
     }
 

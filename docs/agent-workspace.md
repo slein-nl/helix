@@ -239,6 +239,15 @@ servers count; the primary selection's text included, up to 64 KiB), and
 agent's pane, both pick a Helix pane in its tab: for `open`, the one started
 in the directory holding the file, so a pair's other repos work too.
 
+**Claude Code sees the selection.** Each terminal pane runs a Claude Code
+IDE server (a WebSocket on 127.0.0.1, found through a lock file in
+`~/.claude/ide` and `CLAUDE_CODE_SSE_PORT` in the pane's environment), so
+Claude Code started in the pane connects to "Helix Workspace" by itself.
+Selecting in a Helix pane of the same tab shows as "⧉ N lines selected" and
+goes with the next prompt. Its `openFile` tool opens files in that editor, but
+Claude Code keeps it to itself; for the agent to point at code, it runs
+`hxw open`. There is no diff view: set Claude Code's diff tool to "terminal"
+(`/config`), or edits are asked about without showing their diff.
 
 **Configuration** lives in `%APPDATA%\hx-workspace\config.json`
 (`~/.config/hx-workspace/config.json` elsewhere), `$HX_WORKSPACE_CONFIG`, or
