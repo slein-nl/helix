@@ -36,6 +36,7 @@ pub struct HelixLaunch {
 enum FromEditor {
     Frame(proto::Frame),
     Font(proto::Font),
+    State(proto::EditorState),
     Exited(Option<i32>, String),
 }
 
@@ -71,6 +72,8 @@ pub struct HelixPane {
     origin: Point<Pixels>,
     held: Option<proto::Button>,
     scroll: (f32, f32),
+    /// The editor's focused document and selections, as last reported.
+    state: Option<proto::EditorState>,
     _frames: Task<()>,
     _focus: [Subscription; 2],
 }
@@ -172,6 +175,7 @@ impl HelixPane {
             origin: Point::default(),
             held: None,
             scroll: (0., 0.),
+            state: None,
             _frames,
             _focus,
         }
@@ -180,6 +184,10 @@ impl HelixPane {
     fn receive(&mut self, message: FromEditor, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             FromEditor::Font(font) => self.apply_font(&font, window, cx),
+            FromEditor::State(state) => {
+                self.state = Some(state);
+                return;
+            }
             FromEditor::Frame(frame) => {
                 if matches!(self.status, TerminalStatus::Starting) {
                     self.status = TerminalStatus::Live;
@@ -299,6 +307,16 @@ impl HelixPane {
             _ => return,
         };
         let _ = self.input.send(message);
+    }
+
+    /// The editor's focused document and selections, once it has said.
+    pub fn state(&self) -> Option<&proto::EditorState> {
+        self.state.as_ref()
+    }
+
+    /// Open `path` in the editor's focused view with `selection` selected.
+    pub fn open(&self, path: String, selection: proto::TextRange) {
+        let _ = self.input.send(proto::Input::Open { path, selection });
     }
 
     /// The screen as text, one line per row.
@@ -634,6 +652,7 @@ fn start(launch: &HelixLaunch) -> Result<Started, String> {
                 let message = match output {
                     proto::Output::Frame(frame) => FromEditor::Frame(frame),
                     proto::Output::Font(font) => FromEditor::Font(font),
+                    proto::Output::State(state) => FromEditor::State(state),
                 };
                 if frames.send_blocking(message).is_err() {
                     return;

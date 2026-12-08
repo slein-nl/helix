@@ -1,13 +1,13 @@
-use std::{io, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc};
 
-use helix_core::Position;
+use helix_core::{coords_at_pos, graphemes::next_grapheme_boundary, Position};
 use helix_view::{
     clipboard::ClipboardProvider,
     graphics::{Color, CursorKind, Rect, Style},
     input::Event,
     theme,
     view::ViewPosition,
-    DocumentId, ViewId,
+    DocumentId, Editor, ViewId,
 };
 use tui::buffer::Buffer;
 
@@ -22,6 +22,77 @@ pub struct Frame {
     pub background: Option<Color>,
     pub layout: Option<FrameLayout>,
     pub gui: Arc<GuiConfig>,
+    /// The focused document and its selections when the frame was drawn.
+    pub state: Option<FrameState>,
+}
+
+/// The most of the primary selection's text a [`FrameState`] keeps, in bytes.
+pub const MAX_STATE_TEXT: usize = 64 << 10;
+
+/// What the editor has in front of the user, for a window that tells others
+/// (such as an agent) what is being looked at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameState {
+    pub cwd: PathBuf,
+    /// The focused document's file; `None` for a scratch buffer.
+    pub path: Option<PathBuf>,
+    pub modified: bool,
+    /// Each selection's start and end (exclusive), in lines and characters.
+    /// A cursor, Helix's selection of one grapheme, has `start == end`.
+    pub selections: Vec<(Position, Position)>,
+    pub primary: usize,
+    /// The primary selection's text, empty for a cursor, cut to
+    /// [`MAX_STATE_TEXT`] bytes.
+    pub text: String,
+}
+
+impl FrameState {
+    pub fn of(editor: &Editor) -> Self {
+        let view = editor.tree.get(editor.tree.focus);
+        let Some(doc) = editor.document(view.doc) else {
+            return Self::default();
+        };
+        let text = doc.text().slice(..);
+        let selection = doc.selection(view.id);
+        let is_cursor = |range: &helix_core::Range| {
+            range.to() <= next_grapheme_boundary(text, range.from())
+        };
+        let selections = selection
+            .iter()
+            .map(|range| {
+                if is_cursor(range) {
+                    let at = coords_at_pos(text, range.cursor(text));
+                    (at, at)
+                } else {
+                    (coords_at_pos(text, range.from()), coords_at_pos(text, range.to()))
+                }
+            })
+            .collect();
+        let primary = selection.primary();
+        let mut selected = String::new();
+        if !is_cursor(&primary) {
+            for chunk in text.slice(primary.from()..primary.to()).chunks() {
+                let room = MAX_STATE_TEXT - selected.len();
+                if chunk.len() > room {
+                    let mut end = room;
+                    while !chunk.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    selected.push_str(&chunk[..end]);
+                    break;
+                }
+                selected.push_str(chunk);
+            }
+        }
+        Self {
+            cwd: helix_stdx::env::current_working_dir(),
+            path: doc.path().map(|p| p.to_path_buf()),
+            modified: doc.is_modified(),
+            selections,
+            primary: selection.primary_index(),
+            text: selected,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +138,7 @@ pub struct FrameFrontend<P> {
     theme: Option<theme::Mode>,
     mouse: bool,
     gui: Arc<GuiConfig>,
+    state: Option<FrameState>,
     publish: P,
 }
 
@@ -77,6 +149,7 @@ impl<P: FnMut(Frame)> FrameFrontend<P> {
             theme,
             mouse: config.editor.mouse,
             gui: Arc::new(config.gui.clone()),
+            state: None,
             publish,
         }
     }
@@ -124,8 +197,13 @@ impl<P: FnMut(Frame)> Frontend for FrameFrontend<P> {
             background,
             layout,
             gui: Arc::clone(&self.gui),
+            state: self.state.take(),
         });
         Ok(())
+    }
+
+    fn capture_state(&mut self, editor: &Editor) {
+        self.state = Some(FrameState::of(editor));
     }
 
     fn theme_mode(&self) -> Option<theme::Mode> {

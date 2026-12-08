@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_cn::terminal::{
@@ -14,8 +14,8 @@ use gpui_cn::terminal::{
 use gpui_cn::{CommandDialog, CommandEvent, CommandItem, CommandState};
 use gpui_kit::{prelude::*, *};
 use hx_workspace::{
-    Direction, Foreground, Listing, PANE_ENV, PaneId, PaneInfo, Placement, Request, Response,
-    SOCKET_ENV, StackInfo, StackOp, TabInfo,
+    Direction, EditorInfo, Foreground, Listing, PANE_ENV, PaneId, PaneInfo, Placement, Request,
+    Response, SOCKET_ENV, StackInfo, StackOp, TabInfo, TextPos, TextRange,
 };
 use serde_json::Value;
 
@@ -1302,6 +1302,31 @@ impl Workspace {
         }
     }
 
+    /// The Helix pane that `pane` means when it asks about or opens `path`:
+    /// itself when it is one; otherwise, of the Helix panes in its tab
+    /// (hidden stack members too), the one started in the directory that
+    /// holds `path` most closely, then one on screen, then the one shown last.
+    fn editor_for(&self, pane: PaneId, path: Option<&Path>) -> Result<PaneId, String> {
+        if matches!(self.panes[&pane].view, PaneView::Helix(_)) {
+            return Ok(pane);
+        }
+        let index = self
+            .tab_of(pane)
+            .ok_or(format!("pane {pane} is not in a tab"))?;
+        let root = &self.tabs[index].root;
+        let visible = root.visible_panes();
+        root.panes()
+            .into_iter()
+            .filter(|id| matches!(self.panes.get(id).map(|p| &p.view), Some(PaneView::Helix(_))))
+            .max_by_key(|id| {
+                let depth = path
+                    .and_then(|path| within(path, &self.panes[id].launch.cwd))
+                    .unwrap_or(0);
+                (depth, visible.contains(id), self.shown_at.get(id).copied().unwrap_or(0))
+            })
+            .ok_or(format!("no Helix pane in the tab of pane {pane}"))
+    }
+
     fn known(&self, pane: PaneId) -> Result<(), String> {
         if self.panes.contains_key(&pane) {
             Ok(())
@@ -1534,6 +1559,61 @@ impl Workspace {
                 self.known(pane)?;
                 self.stack(pane, name, op, 1, window, cx)?;
                 Ok(Response::ok())
+            }
+            Request::Editor { pane } => {
+                self.known(pane)?;
+                let editor = self.editor_for(pane, None)?;
+                let PaneView::Helix(helix) = &self.panes[&editor].view else {
+                    unreachable!("editor_for returns Helix panes");
+                };
+                let state = helix
+                    .read(cx)
+                    .state()
+                    .cloned()
+                    .ok_or(format!("the editor in pane {editor} has not reported yet"))?;
+                Ok(Response {
+                    editor: Some(editor_info(editor, state)),
+                    ..Response::ok()
+                })
+            }
+            Request::Open {
+                pane,
+                path,
+                selection,
+                focus,
+            } => {
+                self.known(pane)?;
+                let editor = self.editor_for(pane, Some(&path))?;
+                let PaneView::Helix(helix) = &self.panes[&editor].view else {
+                    unreachable!("editor_for returns Helix panes");
+                };
+                let at = |p: TextPos| helix_pane_protocol::TextPos {
+                    line: p.line,
+                    column: p.column,
+                };
+                let selection = match selection {
+                    Some(range) => helix_pane_protocol::TextRange {
+                        start: at(range.start),
+                        end: at(range.end),
+                    },
+                    None => helix_pane_protocol::TextRange::default(),
+                };
+                helix
+                    .read(cx)
+                    .open(path.to_string_lossy().into_owned(), selection);
+                if let Some(index) = self.tab_of(editor) {
+                    let tab = &mut self.tabs[index];
+                    tab.root.reveal(editor);
+                    if tab.zoomed.is_some_and(|z| z != editor) {
+                        tab.zoomed = None;
+                    }
+                    if focus {
+                        tab.focused = editor;
+                        self.activate_tab(index);
+                    }
+                }
+                self.changed(focus, window, cx);
+                Ok(Response::pane(editor))
             }
             Request::GetText { pane } => {
                 self.known(pane)?;
@@ -2106,6 +2186,49 @@ impl Workspace {
     }
 }
 
+/// How deep `dir` is when it holds `path` (its number of components),
+/// comparing without regard to case or separator on Windows.
+fn within(path: &Path, dir: &Path) -> Option<usize> {
+    let key = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let part = c.as_os_str().to_string_lossy();
+                if cfg!(windows) {
+                    part.to_lowercase()
+                } else {
+                    part.into_owned()
+                }
+            })
+            .filter(|c| c != "\\" && c != "/")
+            .collect()
+    };
+    let (path, dir) = (key(path), key(dir));
+    (!dir.is_empty() && path.starts_with(&dir)).then_some(dir.len())
+}
+
+fn editor_info(pane: PaneId, state: helix_pane_protocol::EditorState) -> EditorInfo {
+    let pos = |p: helix_pane_protocol::TextPos| TextPos {
+        line: p.line,
+        column: p.column,
+    };
+    EditorInfo {
+        pane,
+        cwd: state.cwd.into(),
+        path: state.path.map(PathBuf::from),
+        modified: state.modified,
+        selections: state
+            .selections
+            .into_iter()
+            .map(|r| TextRange {
+                start: pos(r.start),
+                end: pos(r.end),
+            })
+            .collect(),
+        primary: state.primary as usize,
+        text: state.text,
+    }
+}
+
 fn set_items(state: &Entity<CommandState>, labels: Vec<String>, cx: &mut App) {
     let items: Vec<CommandItem> = labels
         .into_iter()
@@ -2397,5 +2520,18 @@ mod tests {
         assert!(!wheel_step(&pending, 2., 3.));
         assert!(!wheel_step(&pending, -2., 3.));
         assert!(wheel_step(&pending, -1., 3.));
+    }
+
+    #[test]
+    fn a_path_is_within_the_deepest_directory_holding_it() {
+        let file = Path::new(r"C:\git\Plugins\Shop\src\Order.cs");
+        assert_eq!(within(file, Path::new(r"C:\git\Plugins\Shop")), Some(4));
+        assert_eq!(within(file, Path::new(r"C:\git")), Some(2));
+        assert_eq!(within(file, Path::new(r"C:\git\Plugins\Shopify")), None);
+        assert_eq!(within(file, Path::new("")), None);
+        if cfg!(windows) {
+            assert_eq!(within(file, Path::new(r"c:\GIT\plugins\shop\")), Some(4));
+            assert_eq!(within(Path::new("C:/git/a.rs"), Path::new(r"C:\git")), Some(2));
+        }
     }
 }

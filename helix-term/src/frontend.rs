@@ -19,6 +19,13 @@ pub enum FrontendEvent {
     ReloadConfig,
     PasteClipboard,
     CloseRequested,
+    /// Open a file in the focused view and select a range of it: start and
+    /// end (exclusive) in lines and characters, the same for a cursor.
+    Open {
+        path: std::path::PathBuf,
+        start: Position,
+        end: Position,
+    },
     Exit,
 }
 
@@ -41,6 +48,10 @@ pub trait Frontend {
     fn captures_layout(&self) -> bool {
         false
     }
+
+    /// Called before each `present`, for a frontend that reports the focused
+    /// document and selections along with its frames.
+    fn capture_state(&mut self, _editor: &helix_view::Editor) {}
 
     fn supports_true_color(&self) -> bool {
         true

@@ -15,12 +15,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use helix_core::Position;
 use helix_pane_protocol as proto;
 use helix_term::{
     application::Application,
     cli::{self, Command, Startup},
     frontend::{
-        frame::{Frame, FrameFrontend, FrameLayout},
+        frame::{Frame, FrameFrontend, FrameLayout, FrameState},
         FrontendEvent,
     },
 };
@@ -83,6 +84,7 @@ fn run(startup: Box<Startup>) -> Result<i32> {
             let mut out = BufWriter::new(io::stdout().lock());
             let mut styles = Styles::default();
             let mut font: Option<proto::Font> = None;
+            let mut state: Option<proto::EditorState> = None;
             loop {
                 let frame = {
                     let (slot, ready) = &*writer;
@@ -110,6 +112,15 @@ fn run(startup: Box<Startup>) -> Result<i32> {
                         break;
                     }
                     font = Some(wanted);
+                }
+                // The focused document and selections, when they change.
+                if let Some(now) = frame.state.as_ref().map(editor_state) {
+                    if state.as_ref() != Some(&now) {
+                        if proto::write_output(&mut out, &proto::Output::State(now.clone())).is_err() {
+                            break;
+                        }
+                        state = Some(now);
+                    }
                 }
                 let frame = styles.encode(&frame);
                 if proto::write_output(&mut out, &proto::Output::Frame(frame)).is_err() {
@@ -314,6 +325,31 @@ fn button(b: proto::Button) -> MouseButton {
     }
 }
 
+fn editor_state(state: &FrameState) -> proto::EditorState {
+    let pos = |p: &Position| proto::TextPos {
+        line: p.row as u32,
+        column: p.col as u32,
+    };
+    proto::EditorState {
+        cwd: state.cwd.to_string_lossy().into_owned(),
+        path: state
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        modified: state.modified,
+        selections: state
+            .selections
+            .iter()
+            .map(|(start, end)| proto::TextRange {
+                start: pos(start),
+                end: pos(end),
+            })
+            .collect(),
+        primary: state.primary as u32,
+        text: state.text.clone(),
+    }
+}
+
 fn event(input: proto::Input) -> Option<FrontendEvent> {
     let event = match input {
         proto::Input::Key(key) => Event::Key(KeyEvent {
@@ -357,6 +393,14 @@ fn event(input: proto::Input) -> Option<FrontendEvent> {
         proto::Input::Focus(true) => Event::FocusGained,
         proto::Input::Focus(false) => Event::FocusLost,
         proto::Input::Close => return Some(FrontendEvent::CloseRequested),
+        proto::Input::Open { path, selection } => {
+            let at = |p: proto::TextPos| Position::new(p.line as usize, p.column as usize);
+            return Some(FrontendEvent::Open {
+                path: path.into(),
+                start: at(selection.start),
+                end: at(selection.end),
+            });
+        }
     };
     Some(FrontendEvent::Input(event))
 }

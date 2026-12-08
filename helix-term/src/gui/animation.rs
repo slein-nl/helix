@@ -300,6 +300,7 @@ mod tests {
                 info_visible: false,
             }),
             gui: Default::default(),
+            state: None,
         };
         let from = frame(2);
         let to = frame(30);

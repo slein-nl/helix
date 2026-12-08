@@ -126,6 +126,56 @@ pub enum Request {
         set: BTreeMap<String, String>,
         label: Option<String>,
     },
+    /// What the editor for `pane` shows: its focused document and
+    /// selections. The editor is chosen as for [`Request::Open`], with no
+    /// path to match.
+    Editor { pane: PaneId },
+    /// Open `path` (absolute) in the editor for `pane`, select `selection`
+    /// (a cursor at the start without one), and show that editor. The editor
+    /// is `pane` when it is a Helix pane; otherwise, of the Helix panes in
+    /// its tab, the one whose directory holds `path` most closely, then one
+    /// on screen, then the one shown last.
+    Open {
+        pane: PaneId,
+        path: PathBuf,
+        selection: Option<TextRange>,
+        /// Move keyboard focus to the editor.
+        #[serde(default)]
+        focus: bool,
+    },
+}
+
+/// A place in a document: zero-based line, and zero-based column in
+/// characters (Unicode scalar values).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPos {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// A stretch of a document, `end` exclusive; a cursor has `start == end`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextRange {
+    pub start: TextPos,
+    pub end: TextPos,
+}
+
+/// An editor's focused document and selections.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorInfo {
+    /// The Helix pane.
+    pub pane: PaneId,
+    pub cwd: PathBuf,
+    /// `None` for a buffer with no file.
+    pub path: Option<PathBuf>,
+    /// The document has changes not yet written.
+    pub modified: bool,
+    pub selections: Vec<TextRange>,
+    /// Index of the primary selection.
+    pub primary: usize,
+    /// The primary selection's text, empty for a cursor; long selections
+    /// are cut to their first 64 KiB.
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +200,8 @@ pub struct Response {
     pub list: Option<Listing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorInfo>,
 }
 
 impl Response {

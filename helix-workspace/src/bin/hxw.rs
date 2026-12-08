@@ -6,7 +6,9 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use hx_workspace::{Direction, PANE_ENV, PaneId, Placement, Request, SOCKET_ENV, StackOp, call};
+use hx_workspace::{
+    Direction, PANE_ENV, PaneId, Placement, Request, SOCKET_ENV, StackOp, TextPos, TextRange, call,
+};
 
 const USAGE: &str = "\
 usage: hxw <command> [options]
@@ -31,6 +33,9 @@ Panes default to $HX_WORKSPACE_PANE, the pane the command runs in.
   meta [--pane ID] [--label L] [K=V]...     an empty V removes K
   restore-as [--pane ID] [-- PROGRAM ARGS...]   what the pane runs when the
                                        window restores its session; none forgets it
+  editor [PANE]                        the editor's file and selections, as JSON
+  open [--pane ID] [--focus] PATH[:LINE[:COL]] [--to LINE[:COL]]
+                                       open PATH in the editor, selecting up to --to
 
 DIR is left, right, up or down. The new pane takes that side.
 Spawn without a placement splits right of the pane, or opens a tab outside one.
@@ -38,6 +43,9 @@ Spawn without a placement splits right of the pane, or opens a tab outside one.
 at the split when there is none; a new member shows only when it takes focus.
 --owner closes the new pane when that pane closes.
 --helix runs Helix drawn by the window (hx-pane), the arguments going to it.
+editor and open use PANE when it is Helix, else a Helix pane in its tab: for
+open, the one started in the directory holding PATH. LINE and COL count from 1;
+editor's JSON counts from 0, as language servers do.
 The window is found through $HX_WORKSPACE_SOCKET or --socket PATH.";
 
 fn main() -> ExitCode {
@@ -120,6 +128,43 @@ fn percent(value: &str) -> Result<u8, String> {
     }
 }
 
+/// `LINE[:COL]`, counting from 1, as a position counting from 0.
+fn position(value: &str) -> Option<TextPos> {
+    let (line, column) = match value.split_once(':') {
+        Some((line, column)) => (line, Some(column)),
+        None => (value, None),
+    };
+    let from_one = |v: &str| v.parse::<u32>().ok().map(|n| n.saturating_sub(1));
+    Some(TextPos {
+        line: from_one(line)?,
+        column: match column {
+            Some(c) => from_one(c)?,
+            None => 0,
+        },
+    })
+}
+
+/// `PATH[:LINE[:COL]]` split into the path and its position. A drive
+/// letter's colon stays part of the path.
+fn location(value: &str) -> (&str, Option<TextPos>) {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut path = value;
+    let mut numbers = Vec::new();
+    while numbers.len() < 2 {
+        match path.rsplit_once(':') {
+            Some((rest, n)) if is_number(n) && !rest.is_empty() => {
+                numbers.insert(0, n);
+                path = rest;
+            }
+            _ => break,
+        }
+    }
+    if numbers.is_empty() {
+        return (value, None);
+    }
+    (path, position(&numbers.join(":")))
+}
+
 fn run() -> Result<ExitCode, String> {
     let mut args = Args {
         items: std::env::args().skip(1).collect(),
@@ -161,6 +206,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if let Some(list) = &response.list {
         let json = serde_json::to_string_pretty(list).unwrap_or_default();
+        println!("{}", ascii_json(&json));
+    } else if let Some(editor) = &response.editor {
+        let json = serde_json::to_string_pretty(editor).unwrap_or_default();
         println!("{}", ascii_json(&json));
     } else if let Some(text) = &response.text {
         println!("{text}");
@@ -424,6 +472,61 @@ fn parse(command: &str, args: &mut Args, own: Option<PaneId>) -> Result<Request,
                 label,
             }
         }
+        "editor" => {
+            let mut pane = own;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--pane" => pane = Some(pane_id(&args.value("--pane")?)?),
+                    other => pane = Some(pane_id(other)?),
+                }
+            }
+            Request::Editor { pane: need(pane)? }
+        }
+        "open" => {
+            let mut pane = own;
+            let mut focus = false;
+            let mut target = None;
+            let mut to = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--pane" => pane = Some(pane_id(&args.value("--pane")?)?),
+                    "--focus" => focus = true,
+                    "--to" => to = Some(args.value("--to")?),
+                    _ => target = Some(arg),
+                }
+            }
+            let target = target.ok_or("open needs PATH")?;
+            let (path, start) = location(&target);
+            let start = start.unwrap_or_default();
+            let end = match to {
+                Some(to) => position(&to).ok_or_else(|| format!("--to needs LINE[:COL]: {to}"))?,
+                None => start,
+            };
+            let path = std::path::absolute(path).map_err(|e| format!("{target}: {e}"))?;
+            Request::Open {
+                pane: need(pane)?,
+                path,
+                selection: Some(TextRange { start, end }),
+                focus,
+            }
+        }
         other => return Err(format!("unknown command: {other}\n\n{USAGE}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locations_split_off_line_and_column() {
+        let at = |line, column| Some(TextPos { line, column });
+        assert_eq!(location(r"C:\repo\a.rs"), (r"C:\repo\a.rs", None));
+        assert_eq!(location(r"C:\repo\a.rs:12"), (r"C:\repo\a.rs", at(11, 0)));
+        assert_eq!(location("src/a.rs:12:5"), ("src/a.rs", at(11, 4)));
+        assert_eq!(location("a.rs:x:5"), ("a.rs:x", at(4, 0)));
+        assert_eq!(position("7"), at(6, 0));
+        assert_eq!(position("0:0"), at(0, 0));
+        assert_eq!(position("x"), None);
+    }
 }

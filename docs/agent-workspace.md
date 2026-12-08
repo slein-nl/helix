@@ -230,6 +230,16 @@ meta`) and `--label` let scripts find panes again through `hxw list`, which
 also reports each pane's foreground process and whether it is busy.
 `hxw get-text` prints a pane's visible text.
 
+**The editor beside an agent.** A Helix pane reports its focused file and
+selections to the window, and can be told to open a file at a range.
+`hxw editor` prints that as JSON (zero-based lines and columns, as language
+servers count; the primary selection's text included, up to 64 KiB), and
+`hxw open src/Order.cs:40 --to 52` opens and selects lines 40 to 52
+(one-based, as editors count) and brings the editor into view. Run from an
+agent's pane, both pick a Helix pane in its tab: for `open`, the one started
+in the directory holding the file, so a pair's other repos work too.
+
+
 **Configuration** lives in `%APPDATA%\hx-workspace\config.json`
 (`~/.config/hx-workspace/config.json` elsewhere), `$HX_WORKSPACE_CONFIG`, or
 `--config PATH`. It sets the shell for splits, the program a new tab runs,

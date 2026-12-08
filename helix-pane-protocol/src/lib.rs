@@ -178,10 +178,48 @@ pub struct Font {
     pub features: Vec<([u8; 4], u32)>,
 }
 
+/// A place in a document: a zero-based line, and a zero-based column in
+/// characters (Unicode scalar values) from the start of that line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextPos {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// A stretch of a document, `end` exclusive. A bare cursor has `start ==
+/// end`; Helix's one-character cursor selection is sent that way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextRange {
+    pub start: TextPos,
+    pub end: TextPos,
+}
+
+/// The most of the primary selection's text an [`EditorState`] carries.
+pub const MAX_SELECTION_TEXT: usize = 64 << 10;
+
+/// What the editor has in front of the user: its focused document and
+/// selections. Sent before the frame that first shows it changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditorState {
+    /// The editor's working directory.
+    pub cwd: String,
+    /// The focused document's path; `None` for a buffer with no file.
+    pub path: Option<String>,
+    /// The document has changes not yet written.
+    pub modified: bool,
+    pub selections: Vec<TextRange>,
+    /// Index of the primary selection in `selections`.
+    pub primary: u32,
+    /// The primary selection's text: empty for a bare cursor, cut to
+    /// [`MAX_SELECTION_TEXT`] bytes.
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     Frame(Frame),
     Font(Font),
+    State(EditorState),
 }
 
 /// Modifier bits for keys and the mouse.
@@ -254,6 +292,10 @@ pub enum Input {
     Focus(bool),
     /// Quit as the window closing would.
     Close,
+    /// Open `path` (absolute, or relative to the editor's working directory)
+    /// in the focused view, select `selection` and bring it into view. The
+    /// place left is kept on the jumplist.
+    Open { path: String, selection: TextRange },
 }
 
 // ---------- encoding ----------
@@ -301,6 +343,14 @@ impl Enc {
             None => self.u8(3),
             Some(c) => self.color(c),
         }
+    }
+    fn pos(&mut self, p: TextPos) {
+        self.u32(p.line);
+        self.u32(p.column);
+    }
+    fn range(&mut self, r: TextRange) {
+        self.pos(r.start);
+        self.pos(r.end);
     }
     fn area(&mut self, a: Area) {
         self.u16(a.x);
@@ -359,6 +409,18 @@ impl Dec<'_> {
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    fn pos(&mut self) -> io::Result<TextPos> {
+        Ok(TextPos {
+            line: self.u32()?,
+            column: self.u32()?,
+        })
+    }
+    fn range(&mut self) -> io::Result<TextRange> {
+        Ok(TextRange {
+            start: self.pos()?,
+            end: self.pos()?,
+        })
+    }
     fn area(&mut self) -> io::Result<Area> {
         Ok(Area {
             x: self.u16()?,
@@ -408,6 +470,7 @@ fn read_message(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
 
 const FRAME: u8 = 1;
 const FONT: u8 = 2;
+const STATE: u8 = 3;
 
 const KEY: u8 = 1;
 const MOUSE: u8 = 2;
@@ -415,9 +478,29 @@ const RESIZE: u8 = 3;
 const PASTE: u8 = 4;
 const FOCUS: u8 = 5;
 const CLOSE: u8 = 6;
+const OPEN: u8 = 7;
 
 pub fn write_output(w: &mut impl Write, output: &Output) -> io::Result<()> {
     match output {
+        Output::State(state) => {
+            let mut e = Enc::new(STATE);
+            e.str(&state.cwd);
+            match &state.path {
+                None => e.u8(0),
+                Some(path) => {
+                    e.u8(1);
+                    e.str(path);
+                }
+            }
+            e.u8(state.modified as u8);
+            e.u32(state.selections.len() as u32);
+            for range in &state.selections {
+                e.range(*range);
+            }
+            e.u32(state.primary);
+            e.str(&state.text);
+            e.finish(w)
+        }
         Output::Font(font) => {
             let mut e = Enc::new(FONT);
             match &font.family {
@@ -544,6 +627,28 @@ pub fn read_output(r: &mut impl Read) -> io::Result<Option<Output>> {
     };
     let mut d = Dec(&body);
     match tag {
+        STATE => {
+            let cwd = d.str()?;
+            let path = match d.u8()? {
+                0 => None,
+                _ => Some(d.str()?),
+            };
+            let modified = d.u8()? != 0;
+            let count = d.u32()? as usize;
+            // Each range takes 16 bytes: refuse a count the body cannot hold.
+            if count > d.0.len() / 16 {
+                return Err(invalid("selection count"));
+            }
+            let selections = (0..count).map(|_| d.range()).collect::<io::Result<_>>()?;
+            Ok(Some(Output::State(EditorState {
+                cwd,
+                path,
+                modified,
+                selections,
+                primary: d.u32()?,
+                text: d.str()?,
+            })))
+        }
         FONT => {
             let family = match d.u8()? {
                 0 => None,
@@ -762,6 +867,12 @@ pub fn write_input(w: &mut impl Write, input: &Input) -> io::Result<()> {
             e.finish(w)
         }
         Input::Close => Enc::new(CLOSE).finish(w),
+        Input::Open { path, selection } => {
+            let mut e = Enc::new(OPEN);
+            e.str(path);
+            e.range(*selection);
+            e.finish(w)
+        }
     }
 }
 
@@ -826,6 +937,10 @@ pub fn read_input(r: &mut impl Read) -> io::Result<Option<Input>> {
         PASTE => Input::Paste(d.str()?),
         FOCUS => Input::Focus(d.u8()? != 0),
         CLOSE => Input::Close,
+        OPEN => Input::Open {
+            path: d.str()?,
+            selection: d.range()?,
+        },
         _ => return Err(invalid("input tag")),
     }))
 }
@@ -904,11 +1019,27 @@ mod tests {
             size: Some(12.5),
             features: vec![(*b"calt", 0), (*b"ss01", 1)],
         };
+        let state = EditorState {
+            cwd: "C:\\repo".into(),
+            path: Some("C:\\repo\\src\\lib.rs".into()),
+            modified: true,
+            selections: vec![
+                TextRange::default(),
+                TextRange {
+                    start: TextPos { line: 3, column: 2 },
+                    end: TextPos { line: 3, column: 8 },
+                },
+            ],
+            primary: 1,
+            text: "select\u{e6}".into(),
+        };
         let mut bytes = Vec::new();
         write_output(&mut bytes, &Output::Font(font.clone())).unwrap();
+        write_output(&mut bytes, &Output::State(state.clone())).unwrap();
         write_output(&mut bytes, &Output::Frame(frame.clone())).unwrap();
         let mut r = bytes.as_slice();
         assert_eq!(read_output(&mut r).unwrap(), Some(Output::Font(font)));
+        assert_eq!(read_output(&mut r).unwrap(), Some(Output::State(state)));
         assert_eq!(read_output(&mut r).unwrap(), Some(Output::Frame(frame)));
         assert_eq!(read_output(&mut r).unwrap(), None);
     }
@@ -937,6 +1068,13 @@ mod tests {
             Input::Paste("multi\nline \u{e6}".into()),
             Input::Focus(false),
             Input::Close,
+            Input::Open {
+                path: "src/main.rs".into(),
+                selection: TextRange {
+                    start: TextPos { line: 9, column: 4 },
+                    end: TextPos { line: 11, column: 0 },
+                },
+            },
         ];
         let mut bytes = Vec::new();
         for input in &inputs {

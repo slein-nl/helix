@@ -338,6 +338,7 @@ impl<F: Frontend> Application<F> {
         };
         self.editor.cursor_cache.reset();
         let background = self.editor.theme.get("ui.background").bg;
+        self.frontend.capture_state(&self.editor);
         self.frontend
             .present(pos, kind, background, layout)
             .expect("unable to present frame");
@@ -849,6 +850,34 @@ impl<F: Frontend> Application<F> {
         self.compositor.handle_event(&event, &mut cx)
     }
 
+    /// Open `path` (relative to the working directory, or absolute) in the
+    /// focused view with `start..end` selected, or a cursor at `start` when
+    /// they are equal, centred. The place left goes on the jumplist.
+    fn open_at(&mut self, path: &std::path::Path, start: Position, end: Position) {
+        use helix_view::editor::Action;
+        let path = helix_stdx::path::canonicalize(path);
+        {
+            let (view, doc) = current!(self.editor);
+            doc.append_changes_to_history(view);
+            let jump = (doc.id(), doc.selection(view.id).clone());
+            view.push_jump(doc, jump);
+        }
+        if let Err(err) = self.editor.open(&path, Action::Replace) {
+            self.editor
+                .set_error(format!("Unable to open {}: {err}", path.display()));
+            return;
+        }
+        let (view, doc) = current!(self.editor);
+        let text = doc.text().slice(..);
+        let range = if start == end {
+            Range::point(pos_at_coords(text, start, true))
+        } else {
+            Range::new(pos_at_coords(text, start, false), pos_at_coords(text, end, false))
+        };
+        doc.set_selection(view.id, Selection::single(range.anchor, range.head));
+        align_view(doc, view, Align::Center);
+    }
+
     async fn handle_frontend_event(&mut self, event: FrontendEvent) -> bool {
         let should_redraw = match event {
             FrontendEvent::Input(event) => self.dispatch_input(event),
@@ -901,6 +930,10 @@ impl<F: Frontend> Application<F> {
                 if let Err(err) = crate::commands::quit_all_impl(&mut cx, false) {
                     cx.editor.set_error(err.to_string());
                 }
+                true
+            }
+            FrontendEvent::Open { path, start, end } => {
+                self.open_at(&path, start, end);
                 true
             }
             FrontendEvent::Exit => return false,
