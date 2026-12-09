@@ -188,6 +188,7 @@ pub struct Workspace {
     settings: Config,
     terminal_config: TerminalConfig,
     picker: Option<Picker>,
+    folders: Option<(Entity<crate::folder_picker::FolderPicker>, Subscription)>,
     /// Panels by provider command; they keep running while closed.
     panels: HashMap<Vec<String>, (Entity<Panel>, Subscription)>,
     /// The panel shown over the panes.
@@ -231,12 +232,10 @@ pub struct Workspace {
 }
 
 /// What the first tab runs, unless a saved session is restored.
-pub struct Startup {
-    pub argv: Vec<String>,
-    pub cwd: Option<PathBuf>,
-    pub restore: Option<Saved>,
-    /// Where to save the session as it changes; `None` saves nothing.
-    pub session: Option<PathBuf>,
+pub enum Startup {
+    Folder { dir: PathBuf, fresh: bool },
+    Picker { fresh: bool, selected_profile: std::sync::mpsc::Sender<std::process::Child> },
+    Program { argv: Vec<String>, cwd: Option<PathBuf>, session: Option<PathBuf>, fresh: bool },
 }
 
 /// How a pane was started, to start it again on restore.
@@ -282,6 +281,7 @@ impl Workspace {
             settings,
             terminal_config,
             picker: None,
+            folders: None,
             panels: HashMap::new(),
             panel: None,
             panel_shown: Rc::default(),
@@ -290,7 +290,7 @@ impl Workspace {
             _notice: None,
             split_bounds: Rc::default(),
             drag: None,
-            session: startup.session,
+            session: None,
             saving: None,
             wheel: Rc::default(),
             bar_scroll: ScrollHandle::new(),
@@ -304,17 +304,21 @@ impl Workspace {
             ide: HashMap::new(),
             _requests,
         };
-        let restored = startup
-            .restore
-            .is_some_and(|saved| this.restore(saved, window, cx));
-        if !restored {
-            let pane = this.spawn(startup.cwd, startup.argv, window, cx);
-            this.add_tab(pane);
+        match startup {
+            Startup::Folder { dir, fresh } => this.open_folder(dir, fresh, window, cx),
+            Startup::Picker { fresh, selected_profile } => this.choose_folder(fresh, selected_profile, window, cx),
+            Startup::Program { argv, cwd, session, fresh } => {
+                this.session = session;
+                if !this.restore_session(fresh, window, cx) {
+                    let pane = this.spawn(cwd, argv, window, cx);
+                    this.add_tab(pane);
+                }
+                this.changed(true, window, cx);
+            }
         }
         if let Some(notice) = notice {
             this.show_notice(notice, cx);
         }
-        this.changed(true, window, cx);
         this
     }
 
@@ -331,6 +335,55 @@ impl Workspace {
             });
         }));
         cx.notify();
+    }
+
+    fn restore_session(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !fresh && self.session.as_deref().and_then(crate::session::load)
+            .is_some_and(|saved| self.restore(saved, window, cx))
+    }
+
+    fn open_folder(&mut self, dir: PathBuf, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = crate::folders::remember(&dir) {
+            self.show_notice(format!("Cannot save recent folders: {e}"), cx);
+        }
+        self.folders = None;
+        self.session = self.settings.restore.then(|| crate::folders::session_file(&dir));
+        self.launch_dir = dir;
+        if self.restore_session(fresh, window, cx) {
+            self.changed(true, window, cx);
+            return;
+        }
+
+        let editor = self.spawn_helix(None, vec![".".into()], window, cx);
+        self.add_tab(editor);
+        self.changed(true, window, cx);
+    }
+
+    fn choose_folder(&mut self, fresh: bool, selected_profile: std::sync::mpsc::Sender<std::process::Child>, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.new(|cx| crate::folder_picker::FolderPicker::new(
+            self.launch_dir.clone(), self.settings.theme.clone(), window, cx,
+        ));
+        let events = cx.subscribe_in(&picker, window, move |this, _, dir: &PathBuf, window, cx| {
+            let root = match crate::folders::root(dir) {
+                Ok(root) => root,
+                Err(e) => {
+                    this.show_notice(format!("Cannot open {}: {e}", dir.display()), cx);
+                    return;
+                }
+            };
+            match crate::folders::launch_profile(&this.settings, &root, fresh) {
+                Ok(Some(child)) => {
+                    // The launcher owns the new window. Keep its process attached
+                    // to the original caller after retiring the empty picker.
+                    let _ = selected_profile.send(child);
+                    this.close_all(cx);
+                    cx.quit();
+                }
+                Ok(None) => this.open_folder(root, fresh, window, cx),
+                Err(e) => this.show_notice(e.to_string(), cx),
+            }
+        });
+        self.folders = Some((picker, events));
     }
 
     // ---------- session ----------
@@ -854,7 +907,7 @@ impl Workspace {
     // ---------- keys ----------
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.folders.is_some() {
             return;
         }
         let pressed = &event.keystroke;
@@ -1337,6 +1390,9 @@ impl Workspace {
     // ---------- control requests ----------
 
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) -> Response {
+        if self.folders.is_some() && !matches!(request, Request::List) {
+            return Response::error("choose a workspace first");
+        }
         match self.apply(request, window, cx) {
             Ok(response) => response,
             Err(message) => Response::error(message),
@@ -2496,7 +2552,8 @@ impl Render for Workspace {
                     }
                 }
             }
-            None => div().into_any_element(),
+            None => div().size_full().flex().justify_center().items_center()
+                .children(self.folders.as_ref().map(|(picker, _)| picker.clone())).into_any_element(),
         };
         let picker = self.picker.as_ref().map(|picker| {
             let this = cx.entity().downgrade();
@@ -2565,12 +2622,13 @@ mod tests {
 
     #[test]
     fn a_path_is_within_the_deepest_directory_holding_it() {
-        let file = Path::new(r"C:\git\Plugins\Shop\src\Order.cs");
-        assert_eq!(within(file, Path::new(r"C:\git\Plugins\Shop")), Some(4));
-        assert_eq!(within(file, Path::new(r"C:\git")), Some(2));
-        assert_eq!(within(file, Path::new(r"C:\git\Plugins\Shopify")), None);
+        let file = Path::new("git/Plugins/Shop/src/Order.cs");
+        assert_eq!(within(file, Path::new("git/Plugins/Shop")), Some(3));
+        assert_eq!(within(file, Path::new("git")), Some(1));
+        assert_eq!(within(file, Path::new("git/Plugins/Shopify")), None);
         assert_eq!(within(file, Path::new("")), None);
         if cfg!(windows) {
+            let file = Path::new(r"C:\git\Plugins\Shop\src\Order.cs");
             assert_eq!(within(file, Path::new(r"c:\GIT\plugins\shop\")), Some(4));
             assert_eq!(within(Path::new("C:/git/a.rs"), Path::new(r"C:\git")), Some(2));
         }

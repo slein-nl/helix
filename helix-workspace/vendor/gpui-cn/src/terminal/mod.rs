@@ -178,6 +178,7 @@
 
 mod appearance;
 mod block;
+pub use block::light_box_strokes;
 mod colors;
 mod core;
 mod cursor;

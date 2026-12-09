@@ -267,13 +267,46 @@ title bar (custom or system); see `src/theme.rs` for every setting.
 `"include"` loads another file first; strings can use
 `{config_dir}` and `{env:NAME}`. See `src/config.rs` for an example.
 
-With no arguments and no configured tab program it starts Windows
-PowerShell on Windows or the user's shell on Unix. Pass an executable
-followed by its arguments to launch another program in the first tab.
+**Opening a workspace.** Run `hx-workspace DIRECTORY` or
+`hx-workspace --workspace DIRECTORY` to open a project. Inside a Git checkout,
+the nearest worktree root becomes the workspace. Elsewhere, the selected
+directory becomes the root. A new workspace starts with the native Helix file
+picker there. New terminal splits inherit that directory.
+
+With no arguments, a configured `tab` program keeps its usual startup and
+session. An explicit `HX_WORKSPACE_SESSION` also keeps the shell or profile
+startup. Otherwise the window opens a keyboard-driven directory picker. Type
+to filter recent projects or enter a path such as `~/code/erp`. Use the arrows
+and Enter to choose. Tab browses inside the selection. In the folder browser,
+Enter descends, Alt+Up goes to the parent, and Ctrl+Enter opens the current
+directory. Esc clears the filter, then returns to the recent list.
+
+A project can use its existing agent launcher from both the command line and
+the picker. In your user workspace config, register the checkout and the
+command that opens its window.
+
+```json
+{
+  "folder-launchers": {
+    "~/code/erp": ["{config_dir}/profiles/erp/erp-workspace"]
+  }
+}
+```
+
+The launcher runs in the checkout root and manages its own layout and session.
+Opening a symlink or a subdirectory of the same checkout selects the same
+launcher. A linked worktree has its own root. When the user requests
+`--fresh`, the launcher receives that flag.
+
+The last 50 selected roots are saved in `recent-workspaces.json` under
+`$XDG_STATE_HOME/hx-workspace` (normally `~/.local/state/hx-workspace`) on
+Linux or `%LOCALAPPDATA%\hx-workspace` on Windows. Each root has its own
+`workspaces/<hash-of-root>/terminal-session.json`. To launch a one-off terminal
+program, use `hx-workspace -- PROGRAM ARGS...`.
 
 **Session restore.** The window saves its arrangement half a second after
-each change, to `%LOCALAPPDATA%\hx-workspace\session.json` (or
-`$HX_WORKSPACE_SESSION`), and restores it when started without a program:
+each change. Configured profiles use `session.json` in the state directory
+or the file set by `HX_WORKSPACE_SESSION`. Reopening restores the saved
 tabs, splits and their ratios, stacks, parked panes, owners, metadata,
 labels and session cards. Each pane starts again from what started it, or
 from what `hxw restore-as -- PROGRAM ARGS...` registered for it; panes whose

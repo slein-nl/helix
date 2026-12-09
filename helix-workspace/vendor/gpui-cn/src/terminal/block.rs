@@ -13,6 +13,74 @@ use gpui_kit::{Bounds, Hsla, Pixels, point, px};
 pub(crate) fn quads(
     text: &str,
     bounds: Bounds<Pixels>,
+    color: Hsla,
+    scale: f32,
+) -> Option<impl Iterator<Item = (Bounds<Pixels>, Hsla)>> {
+    let strokes = light_box_strokes(text, bounds, scale);
+    let blocks = block_quads(text, bounds, color, scale);
+    if strokes.is_none() && blocks.is_none() {
+        return None;
+    }
+    Some(
+        strokes
+            .into_iter()
+            .flatten()
+            .map(move |stroke| (stroke, color))
+            .chain(blocks.into_iter().flatten()),
+    )
+}
+
+/// Cell-aligned strokes for the light box characters used in editor borders.
+pub fn light_box_strokes(
+    symbol: &str,
+    bounds: Bounds<Pixels>,
+    scale: f32,
+) -> Option<impl Iterator<Item = Bounds<Pixels>>> {
+    let (left, right, up, down) = match symbol {
+        "─" => (true, true, false, false),
+        "│" => (false, false, true, true),
+        "┌" => (false, true, false, true),
+        "┐" => (true, false, false, true),
+        "└" => (false, true, true, false),
+        "┘" => (true, false, true, false),
+        "├" => (false, true, true, true),
+        "┤" => (true, false, true, true),
+        "┬" => (true, true, false, true),
+        "┴" => (true, true, true, false),
+        "┼" => (true, true, true, true),
+        _ => return None,
+    };
+    let stroke = px(1.0 / scale);
+    let mid_x = snap(bounds.center().x, scale);
+    let mid_y = snap(bounds.center().y, scale);
+    let horizontal = (left || right).then(|| {
+        let start = if left {
+            snap(bounds.left(), scale)
+        } else {
+            mid_x
+        };
+        let end = if right {
+            snap(bounds.right(), scale)
+        } else {
+            mid_x + stroke
+        };
+        Bounds::from_corners(point(start, mid_y), point(end, mid_y + stroke))
+    });
+    let vertical = (up || down).then(|| {
+        let start = if up { snap(bounds.top(), scale) } else { mid_y };
+        let end = if down {
+            snap(bounds.bottom(), scale)
+        } else {
+            mid_y + stroke
+        };
+        Bounds::from_corners(point(mid_x, start), point(mid_x + stroke, end))
+    });
+    Some(horizontal.into_iter().chain(vertical))
+}
+
+fn block_quads(
+    text: &str,
+    bounds: Bounds<Pixels>,
     mut color: Hsla,
     scale: f32,
 ) -> Option<impl Iterator<Item = (Bounds<Pixels>, Hsla)>> {
@@ -94,7 +162,7 @@ mod tests {
 
     #[test]
     fn ordinary_text_is_not_treated_as_a_block_glyph() {
-        for text in ["", " ", "a", "hello", "\u{754c}", "e\u{301}", "\u{2500}"] {
+        for text in ["", " ", "a", "hello", "\u{754c}", "e\u{301}"] {
             assert!(
                 quads(text, Bounds::default(), rgb(0).into(), 2.0).is_none(),
                 "{text}"

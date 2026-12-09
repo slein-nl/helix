@@ -87,6 +87,33 @@ struct Look {
     colors: TerminalColors,
 }
 
+impl Look {
+    fn new(
+        appearance: TerminalAppearance,
+        colors: TerminalColors,
+        features: FontFeatures,
+        window: &mut Window,
+        cx: &App,
+    ) -> Self {
+        let (cell, padding) = appearance.measure(window, cx);
+        let mut font = gpui_kit::font(
+            appearance
+                .font_family()
+                .cloned()
+                .unwrap_or_else(|| "Cascadia Mono".into()),
+        );
+        font.weight = appearance.font_weight();
+        font.features = features;
+        Self {
+            font,
+            cell,
+            padding,
+            colors,
+            font_size: appearance.font_size().unwrap_or(px(14.)),
+        }
+    }
+}
+
 impl EventEmitter<TerminalEvent> for HelixPane {}
 
 /// The editor's focused document or its selections changed (see
@@ -109,21 +136,7 @@ impl HelixPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (cell, padding) = appearance.measure(window, cx);
-        let mut font = gpui_kit::font(
-            appearance
-                .font_family()
-                .cloned()
-                .unwrap_or_else(|| "Cascadia Mono".into()),
-        );
-        font.features = FontFeatures::disable_ligatures();
-        let look = Look {
-            font,
-            font_size: appearance.font_size().unwrap_or(px(14.)),
-            cell,
-            padding,
-            colors,
-        };
+        let look = Look::new(appearance.clone(), colors, FontFeatures::disable_ligatures(), window, cx);
 
         let (input, frames, child, status) = match start(&launch) {
             Ok((input, frames, child)) => (input, Some(frames), Some(child), TerminalStatus::Starting),
@@ -226,18 +239,11 @@ impl HelixPane {
     fn apply_font(&mut self, font: &proto::Font, window: &mut Window, cx: &mut Context<Self>) {
         let mut appearance = self.appearance.clone();
         if let Some(family) = font.family.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-            appearance = appearance.with_font_family(family.to_owned());
+            appearance = crate::resolve_grid_font(appearance.with_font_family(family.to_owned()));
         }
         if let Some(points) = font.size {
             appearance = appearance.with_font_size(px(points * 96. / 72.));
         }
-        let (cell, padding) = appearance.measure(window, cx);
-        let mut gpui_font = gpui_kit::font(
-            appearance
-                .font_family()
-                .cloned()
-                .unwrap_or_else(|| "Cascadia Mono".into()),
-        );
         // Ligatures off unless the config turns them on: they would pull
         // glyphs off their cells.
         let mut features: Vec<(String, u32)> = vec![("calt".into(), 0)];
@@ -246,14 +252,7 @@ impl HelixPane {
             features.retain(|(t, _)| *t != tag);
             features.push((tag, *value));
         }
-        gpui_font.features = FontFeatures(Arc::new(features));
-        self.look = Look {
-            font: gpui_font,
-            font_size: appearance.font_size().unwrap_or(self.look.font_size),
-            cell,
-            padding,
-            colors: self.look.colors.clone(),
-        };
+        self.look = Look::new(appearance, self.look.colors.clone(), FontFeatures(Arc::new(features)), window, cx);
         self.animation.stop();
         cx.notify();
     }
@@ -857,6 +856,18 @@ struct Painter<'a> {
     origin: Point<Pixels>,
 }
 
+// Keep glyph offsets inside each grapheme, even across font fallback runs.
+fn align_glyphs(runs: &mut [ShapedRun], columns: &[u16], width: u16, cell_width: Pixels) {
+    let mut anchors = vec![None; usize::from(width)];
+    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        let Some(&column) = columns.get(glyph.index) else {
+            continue;
+        };
+        let anchor = *anchors[usize::from(column)].get_or_insert(glyph.position.x);
+        glyph.position.x = cell_width * f32::from(column) + (glyph.position.x - anchor);
+    }
+}
+
 impl Painter<'_> {
     fn row_top(&self, row: u16) -> Pixels {
         self.origin.y + self.look.cell.height * f32::from(row)
@@ -894,25 +905,17 @@ impl Painter<'_> {
             return;
         };
         let cell = self.look.cell;
-        // Group cells into runs of one style; a run with a wide cell is drawn
-        // cell by cell so fallback glyphs stay on their columns.
         let mut column = 0u16;
         let mut index = 0;
-        while index < cells.len() {
+        while index < cells.len() && column < columns.end {
             let style_index = cells[index].style;
             let start_column = column;
-            let mut text = String::new();
-            let mut wide = false;
             let mut end = index;
             while end < cells.len() && cells[end].style == style_index {
-                let c = &cells[end];
-                text.push_str(if c.symbol.is_empty() { " " } else { &c.symbol });
-                wide |= c.width > 1;
-                column += u16::from(c.width.max(1));
+                column += u16::from(cells[end].width.max(1));
                 end += 1;
             }
-            let run_columns = start_column..column;
-            if run_columns.end > columns.start && run_columns.start < columns.end {
+            if column > columns.start {
                 let style = self.style(frame, style_index);
                 let (fg, bg) = self.palette.cell(&style);
                 let span = Bounds::new(
@@ -922,26 +925,40 @@ impl Painter<'_> {
                 if bg != self.palette.background {
                     window.paint_quad(fill(span, bg));
                 }
-                if !text.trim().is_empty() {
-                    if wide {
-                        let mut x = start_column;
-                        for c in &cells[index..end] {
-                            let symbol = if c.symbol.is_empty() { " " } else { c.symbol.as_str() };
-                            self.text(symbol, &style, fg, point(self.column_left(x), top), window, cx);
-                            x += u16::from(c.width.max(1));
-                        }
-                    } else {
-                        self.text(&text, &style, fg, span.origin, window, cx);
-                    }
+                let run = &cells[index..end];
+                if run.iter().any(|c| !c.symbol.trim().is_empty())
+                    || style.underline != proto::Underline::None
+                    || style.modifier & proto::modifier::CROSSED_OUT != 0
+                {
+                    self.text(run, &style, fg, span.origin, window, cx);
                 }
             }
             index = end;
         }
     }
 
+    /// Join the light box-drawing strokes at cell edges, including any
+    /// leading between rows. Glyph ink alone need not fill the cell.
+    fn box_strokes(
+        &self,
+        symbol: &str,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) -> bool {
+        let bounds = Bounds::new(origin, self.look.cell);
+        let Some(strokes) = gpui_cn::terminal::light_box_strokes(symbol, bounds, window.scale_factor()) else {
+            return false;
+        };
+        for stroke in strokes {
+            window.paint_quad(fill(stroke, color));
+        }
+        true
+    }
+
     fn text(
         &self,
-        text: &str,
+        cells: &[proto::Cell],
         style: &proto::Style,
         color: Hsla,
         origin: Point<Pixels>,
@@ -951,7 +968,7 @@ impl Painter<'_> {
         use proto::modifier as m;
         let mut font = self.look.font.clone();
         if style.modifier & m::BOLD != 0 {
-            font.weight = FontWeight::BOLD;
+            font.weight = FontWeight(font.weight.0.max(FontWeight::BOLD.0));
         }
         if style.modifier & m::ITALIC != 0 {
             font.style = FontStyle::Italic;
@@ -966,6 +983,24 @@ impl Painter<'_> {
             thickness: px(1.),
             color: Some(color),
         });
+        // A shaped glyph identifies its source UTF-8 byte. Helix supplies
+        // columns per grapheme, including empty cells and double-width cells.
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        let mut width = 0;
+        for cell in cells {
+            let at = point(origin.x + self.look.cell.width * f32::from(width), origin.y);
+            if cell.symbol.is_empty() || self.box_strokes(&cell.symbol, at, color, window) {
+                text.push(' ');
+            } else {
+                text.push_str(&cell.symbol);
+            }
+            columns.resize(text.len(), width);
+            width += u16::from(cell.width.max(1));
+        }
+        if underline.is_none() && strikethrough.is_none() && text.trim().is_empty() {
+            return;
+        }
         let run = TextRun {
             len: text.len(),
             font,
@@ -974,15 +1009,28 @@ impl Painter<'_> {
             underline,
             strikethrough,
         };
-        // Every glyph one cell wide: the cell is snapped to whole pixels, and
-        // fractional advances would drift off the grid along a run.
-        let line = window.text_system().shape_line(
-            SharedString::from(text.to_owned()),
-            self.look.font_size,
-            &[run],
-            Some(self.look.cell.width),
+        let mut line =
+            window
+                .text_system()
+                .shape_line(text.into(), self.look.font_size, &[run], None);
+        let mut runs = line.runs.clone();
+        align_glyphs(&mut runs, &columns, width, self.look.cell.width);
+        *line = Arc::new(LineLayout {
+            font_size: line.font_size,
+            width: self.look.cell.width * f32::from(width),
+            ascent: line.ascent,
+            descent: line.descent,
+            runs,
+            len: line.len(),
+        });
+        let _ = line.paint(
+            origin,
+            self.look.cell.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
         );
-        let _ = line.paint(origin, self.look.cell.height, TextAlign::Left, None, window, cx);
     }
 
     /// A cursor at `at` (relative to the grid), over the cell at
@@ -1006,20 +1054,19 @@ impl Painter<'_> {
         let cell = self.look.cell;
         let origin = point(self.origin.x + px(at.x), self.origin.y + px(at.y));
         // The cell under the cursor, for its colors and glyph.
-        let (symbol, cell_style, width) = frame
+        let cursor_cell = frame
             .rows
             .get(row as usize)
             .and_then(|cells| {
                 let mut x = 0;
                 cells.iter().find_map(|c| {
-                    let found = (x == column).then(|| {
-                        (c.symbol.clone(), self.style(frame, c.style), c.width.max(1))
-                    });
+                    let found = (x == column).then_some(c);
                     x += u16::from(c.width.max(1));
                     found
                 })
-            })
-            .unwrap_or((" ".into(), proto::Style::default(), 1));
+            });
+        let cell_style = cursor_cell.map(|c| self.style(frame, c.style)).unwrap_or_default();
+        let width = cursor_cell.map_or(1, |c| c.width.max(1));
         let (fg, bg) = self.palette.cell(&cell_style);
         match kind {
             proto::CursorKind::Bar => window.paint_quad(fill(
@@ -1054,9 +1101,8 @@ impl Painter<'_> {
                     window.paint_quad(fill(bounds, cursor_bg.opacity(0.75)));
                 } else {
                     window.paint_quad(fill(bounds, cursor_bg));
-                    let symbol = if symbol.is_empty() { " ".to_owned() } else { symbol };
-                    if !symbol.trim().is_empty() {
-                        self.text(&symbol, &styled, cursor_fg, origin, window, cx);
+                    if let Some(cell) = cursor_cell.filter(|c| !c.symbol.trim().is_empty()) {
+                        self.text(std::slice::from_ref(cell), &styled, cursor_fg, origin, window, cx);
                     }
                 }
             }
@@ -1314,6 +1360,35 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn glyphs_follow_editor_cells_across_font_runs() {
+        let glyph = |index, x| ShapedGlyph {
+            id: GlyphId(1),
+            position: point(px(x), px(0.)),
+            index,
+            is_emoji: false,
+        };
+        // One narrow letter, a base with a combining mark, a wide CJK cell, then a border.
+        let columns = [0, 1, 1, 1, 2, 2, 2, 4];
+        let mut runs = [
+            ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph(0, 0.), glyph(1, 3.)],
+            },
+            ShapedRun {
+                font_id: FontId(1),
+                glyphs: vec![glyph(2, 4.), glyph(4, 9.), glyph(7, 23.)],
+            },
+        ];
+        align_glyphs(&mut runs, &columns, 5, px(10.));
+        let positions: Vec<_> = runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|g| f32::from(g.position.x))
+            .collect();
+        assert_eq!(positions, [0., 10., 11., 20., 40.]);
+    }
 
     fn press(name: &str, text: Option<&str>, shift: bool, control: bool, alt: bool) -> Option<proto::Key> {
         let m = Modifiers {

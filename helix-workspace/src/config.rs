@@ -131,6 +131,8 @@ pub struct Config {
     pub shell: Vec<String>,
     /// What a new tab runs, and where.
     pub tab: Option<Program>,
+    /// Trusted launch commands keyed by checkout root (including its symlink aliases).
+    pub folder_launchers: BTreeMap<PathBuf, Vec<String>>,
     /// The `hx-pane` program (and leading arguments) for Helix panes; by
     /// default the one beside this executable, else on the PATH.
     pub helix: Vec<String>,
@@ -221,6 +223,23 @@ pub fn load(path: Option<&Path>) -> Config {
         });
     }
 
+    if let Some(launchers) = raw.get("folder-launchers") {
+        use serde::Deserialize;
+        match BTreeMap::<String, Vec<String>>::deserialize(launchers) {
+            Ok(entries) => {
+                for (root, argv) in entries {
+                    let path = crate::folders::typed_path(Path::new(""), &root);
+                    if path.is_absolute() && argv.first().is_some_and(|s| !s.is_empty()) {
+                        config.folder_launchers.insert(path, argv);
+                    } else {
+                        errors.push(format!("folder-launchers: {root} needs an absolute root and a launch command"));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("folder-launchers: {e}")),
+        }
+    }
+
     let mut keys: BTreeMap<String, Value> = DEFAULT_KEYS
         .iter()
         .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
@@ -278,7 +297,7 @@ fn read(path: &Path, into: &mut serde_json::Map<String, Value>, errors: &mut Vec
     for (key, value) in map {
         match (into.get_mut(&key), value) {
             // Merge key maps so an including file adds bindings.
-            (Some(Value::Object(existing)), Value::Object(more)) if key == "keys" => {
+            (Some(Value::Object(existing)), Value::Object(more)) if key == "keys" || key == "folder-launchers" => {
                 existing.extend(more);
             }
             // And appearance, its colour maps included, setting by setting.
