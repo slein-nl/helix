@@ -7,11 +7,13 @@
 //! Helix pane is its editor (see `Workspace::editor_for`).
 //!
 //! Over the connection runs MCP (JSON-RPC 2.0, one message per text frame).
-//! The window pushes `selection_changed` as the user moves about in the
-//! editor, which Claude Code shows and sends with the next prompt, and
-//! offers tools to open a file at a range and to ask what is selected.
-//! Claude Code keeps those tools to itself: the model sees only
-//! `getDiagnostics` and `executeCode`, which this server does not have.
+//! On the `mention-selection` binding the window sends `at_mentioned`, and
+//! Claude Code puts `@file#L40-52` into the prompt being typed. Selections
+//! are not pushed as they change (`selection_changed`): Claude Code would
+//! show every one in the prompt and send it along. The server also offers
+//! tools to open a file at a range and to ask what is selected, but Claude
+//! Code keeps those to itself: the model sees only `getDiagnostics` and
+//! `executeCode`, which this server does not have.
 //!
 //! Diffs are not offered. Claude Code still tries `openDiff` for every
 //! edit unless its diff tool is set to "terminal" (`/config`); when that
@@ -24,10 +26,10 @@
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hx_workspace::{EditorInfo, PaneId, Request, Response, TextPos, TextRange};
 use serde_json::{Value, json};
@@ -37,10 +39,8 @@ use tungstenite::{Message, WebSocket};
 /// What Claude Code is told this IDE is called.
 const IDE_NAME: &str = "Helix Workspace";
 const AUTH_HEADER: &str = "x-claude-code-ide-authorization";
-/// How often a connection looks for selections to push, and the least time
-/// between two pushes: moving through a file sends only where it stopped.
+/// How often a connection looks for messages to send.
 const TICK: Duration = Duration::from_millis(50);
-const PUSH_EVERY: Duration = Duration::from_millis(100);
 
 /// Answers a control request on the window's UI thread; callable from any
 /// thread.
@@ -63,7 +63,8 @@ pub struct Server {
     stop: Arc<AtomicBool>,
 }
 
-type Clients = Arc<Mutex<Vec<mpsc::Sender<String>>>>;
+/// The connected agents, by connection number: where to send them messages.
+type Clients = Arc<Mutex<Vec<(u64, mpsc::Sender<String>)>>>;
 
 impl Server {
     /// Listen for `pane`'s agent, which runs in `cwd`.
@@ -117,16 +118,21 @@ impl Server {
         })
     }
 
-    /// Push the editor's selection to every agent connected.
-    pub fn selection_changed(&self, editor: &EditorInfo) {
-        let Some(params) = selection(editor) else {
-            return;
-        };
-        let message = notification("selection_changed", params);
-        self.clients
-            .lock()
-            .unwrap()
-            .retain(|client| client.send(message.clone()).is_ok());
+    /// Whether an agent is connected.
+    pub fn connected(&self) -> bool {
+        !self.clients.lock().unwrap().is_empty()
+    }
+
+    /// Put `@path#L<first>-<last>` (lines from 0 here) into the prompt of
+    /// every agent connected. False when none is.
+    pub fn mention(&self, path: &Path, first: u32, last: u32) -> bool {
+        let message = notification(
+            "at_mentioned",
+            json!({ "filePath": plain(path), "lineStart": first, "lineEnd": last }),
+        );
+        let mut clients = self.clients.lock().unwrap();
+        clients.retain(|(_, client)| client.send(message.clone()).is_ok());
+        !clients.is_empty()
     }
 }
 
@@ -244,45 +250,36 @@ impl Connection {
         if socket.get_ref().set_read_timeout(Some(TICK)).is_err() {
             return;
         }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let (push, pushed) = mpsc::channel();
-        clients.lock().unwrap().push(push.clone());
-        self.run(&mut socket, &push, &pushed);
+        clients.lock().unwrap().push((number, push));
+        self.run(&mut socket, &pushed);
+        clients.lock().unwrap().retain(|(n, _)| *n != number);
         let _ = socket.close(None);
         let _ = socket.flush();
     }
 
-    fn run(
-        &self,
-        socket: &mut WebSocket<TcpStream>,
-        push: &mpsc::Sender<String>,
-        pushed: &mpsc::Receiver<String>,
-    ) {
-        // Selections waiting to go out: only the newest matters.
-        let mut waiting: Option<String> = None;
-        let mut last_push = Instant::now() - PUSH_EVERY;
+    fn run(&self, socket: &mut WebSocket<TcpStream>, pushed: &mpsc::Receiver<String>) {
         loop {
             loop {
                 match pushed.try_recv() {
-                    Ok(message) => waiting = Some(message),
+                    Ok(message) => {
+                        if socket.send(Message::text(message)).is_err() {
+                            return;
+                        }
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     // The pane closed.
                     Err(mpsc::TryRecvError::Disconnected) => return,
                 }
-            }
-            if last_push.elapsed() >= PUSH_EVERY
-                && let Some(message) = waiting.take()
-            {
-                if socket.send(Message::text(message)).is_err() {
-                    return;
-                }
-                last_push = Instant::now();
             }
             match socket.read() {
                 Ok(Message::Text(text)) => {
                     let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
                     };
-                    if let Some(reply) = self.answer(&message, push)
+                    if let Some(reply) = self.answer(&message)
                         && socket.send(Message::text(reply.to_string())).is_err()
                     {
                         return;
@@ -303,17 +300,9 @@ impl Connection {
     }
 
     /// The reply to a JSON-RPC message; `None` for notifications.
-    fn answer(&self, message: &Value, push: &mpsc::Sender<String>) -> Option<Value> {
+    fn answer(&self, message: &Value) -> Option<Value> {
         let method = message["method"].as_str().unwrap_or_default();
-        let Some(id) = message.get("id").cloned() else {
-            // Connected: show the agent what is selected already.
-            if matches!(method, "notifications/initialized" | "ide_connected")
-                && let Some(params) = self.editor().as_ref().and_then(selection)
-            {
-                let _ = push.send(notification("selection_changed", params));
-            }
-            return None;
-        };
+        let id = message.get("id").cloned()?;
         let params = &message["params"];
         let result = match method {
             "initialize" => Ok(json!({
@@ -581,7 +570,7 @@ fn advance(at: TextPos, text: &str) -> TextPos {
     }
 }
 
-/// What `selection_changed` and `getCurrentSelection` say: the primary
+/// What `getCurrentSelection` says: the primary
 /// selection, lines and characters from 0, its end exclusive.
 fn selection(editor: &EditorInfo) -> Option<Value> {
     let path = editor.path.as_deref()?;

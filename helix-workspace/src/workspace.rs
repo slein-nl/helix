@@ -20,7 +20,7 @@ use hx_workspace::{
 use serde_json::Value;
 
 use crate::config::{Builtin, Config, KeyAction, Pick, PickSource, fill};
-use crate::helix::{EditorChanged, HelixLaunch, HelixPane};
+use crate::helix::{HelixLaunch, HelixPane};
 use crate::ide;
 use crate::panel::{Panel, PanelEvent};
 use crate::session::{Saved, SavedPane, SavedTab};
@@ -131,7 +131,7 @@ struct Pane {
     owner: Option<PaneId>,
     label: String,
     meta: BTreeMap<String, String>,
-    _events: Vec<Subscription>,
+    _events: Subscription,
 }
 
 #[derive(Default)]
@@ -523,7 +523,12 @@ impl Workspace {
             Cursor::Underline => CursorShape::Underline,
         };
         let source = DefaultCursor(engine, shape);
-        let terminal = cx.new(|cx| TerminalState::new(source, config, window, cx));
+        let terminal = cx.new(|cx| {
+            let mut terminal = TerminalState::new(source, config, window, cx);
+            // File links open in the tab's editor (see `open_link`).
+            terminal.set_host_links(true);
+            terminal
+        });
         self.add_pane(id, PaneView::Terminal(terminal), launch, window, cx);
         id
     }
@@ -587,11 +592,8 @@ impl Workspace {
             this.terminal_event(id, event, window, cx)
         };
         let _events = match &view {
-            PaneView::Terminal(t) => vec![cx.subscribe_in(t, window, move |this, _, e, w, cx| on_event(this, e, w, cx))],
-            PaneView::Helix(h) => vec![
-                cx.subscribe_in(h, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
-                cx.subscribe(h, move |this, _, _: &EditorChanged, cx| this.editor_changed(id, cx)),
-            ],
+            PaneView::Terminal(t) => cx.subscribe_in(t, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
+            PaneView::Helix(h) => cx.subscribe_in(h, window, move |this, _, e, w, cx| on_event(this, e, w, cx)),
         };
         self.panes.insert(
             id,
@@ -724,23 +726,60 @@ impl Workspace {
         }
     }
 
-    /// Tell the agents in the tab of Helix pane `editor` what it selects.
-    fn editor_changed(&mut self, editor: PaneId, cx: &mut Context<Self>) {
-        let Some(index) = self.tab_of(editor) else {
+    /// Mention the tab's editor selection to its agent (`@file#L40-52` in
+    /// Claude Code's prompt) and focus the agent. The editor is the focused
+    /// pane when it is Helix; the agent is the focused pane when it has one
+    /// connected, else the tab's agent on screen or shown last.
+    fn mention_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
             return;
         };
-        let Some(PaneView::Helix(helix)) = self.panes.get(&editor).map(|p| &p.view) else {
+        let focused = self.tabs[index].focused;
+        let agent = self.tabs[index]
+            .root
+            .panes()
+            .into_iter()
+            .filter(|id| self.ide.get(id).is_some_and(ide::Server::connected))
+            .max_by_key(|id| {
+                let visible = self.tabs[index].root.visible_panes().contains(id);
+                (*id == focused, visible, self.shown_at.get(id).copied().unwrap_or(0))
+            });
+        let Some(agent) = agent else {
+            self.show_notice("no Claude Code in this tab is connected to the window".into(), cx);
             return;
         };
-        let Some(state) = helix.read(cx).state().cloned() else {
-            return;
+        let editor = match self.editor_for(focused, None) {
+            Ok(editor) => editor,
+            Err(_) => match self.editor_for(agent, None) {
+                Ok(editor) => editor,
+                Err(e) => return self.show_notice(e, cx),
+            },
         };
-        let info = editor_info(editor, state);
-        for pane in self.tabs[index].root.panes() {
-            if let Some(server) = self.ide.get(&pane) {
-                server.selection_changed(&info);
-            }
+        let PaneView::Helix(helix) = &self.panes[&editor].view else {
+            unreachable!("editor_for returns Helix panes");
+        };
+        let state = helix.read(cx).state().cloned();
+        let Some((path, range)) = state.and_then(|state| {
+            let range = state.selections.get(state.primary as usize).copied()?;
+            Some((PathBuf::from(state.path?), range))
+        }) else {
+            return self.show_notice("the editor has no file open".into(), cx);
+        };
+        // A selection of whole lines ends at the start of the next one.
+        let last = if range.end.column == 0 && range.end.line > range.start.line {
+            range.end.line - 1
+        } else {
+            range.end.line
+        };
+        if !self.ide[&agent].mention(&path, range.start.line, last) {
+            return self.show_notice("the agent has disconnected".into(), cx);
         }
+        let tab = &mut self.tabs[index];
+        tab.focused = agent;
+        if tab.zoomed.is_some_and(|z| z != agent) {
+            tab.zoomed = None;
+        }
+        self.changed(true, window, cx);
     }
 
     /// Close `pane` and every pane it owns.
@@ -847,7 +886,35 @@ impl Workspace {
             TerminalEvent::TitleChanged | TerminalEvent::Exited(_) | TerminalEvent::Failed(_) => {
                 cx.notify()
             }
+            TerminalEvent::LinkClicked(url) => self.open_link(pane, url, window, cx),
             _ => {}
+        }
+    }
+
+    /// Open a link clicked in `pane`: a file in the tab's editor, at its
+    /// line and column when the link has them, and focus it; anything else,
+    /// or a file when the tab has no editor, with the platform opener.
+    fn open_link(&mut self, pane: PaneId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, at)) = file_link(url)
+            && path.is_file()
+            && self.editor_for(pane, Some(&path)).is_ok()
+        {
+            let selection = at.map(|at| TextRange { start: at, end: at });
+            let request = Request::Open {
+                pane,
+                path,
+                selection,
+                focus: true,
+            };
+            if let Err(e) = self.apply(request, window, cx) {
+                self.show_notice(e, cx);
+            }
+            return;
+        }
+        match file_link(url) {
+            // A bare path is no URL the opener understands.
+            Some((path, _)) if !url.contains("://") => cx.open_url(&path.to_string_lossy()),
+            _ => cx.open_url(url),
         }
     }
 
@@ -925,6 +992,7 @@ impl Workspace {
         self.close_panel(cx);
         match builtin {
             Builtin::NewTab => self.new_tab(window, cx),
+            Builtin::MentionSelection => self.mention_selection(window, cx),
             Builtin::SplitRight => self.split_focused(Direction::Right, window, cx),
             Builtin::SplitDown => self.split_focused(Direction::Down, window, cx),
             Builtin::ClosePane => {
@@ -2227,6 +2295,90 @@ impl Workspace {
     }
 }
 
+/// The file a link names, and where in it (from 0) when the link says: a
+/// `file://` URL, with `#L12`, `#L12C5` or `#L12-20` after it, or a bare
+/// absolute path, with `(12,5)`, `(12)`, `:12:5` or `:12` after it.
+fn file_link(url: &str) -> Option<(PathBuf, Option<TextPos>)> {
+    let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).map(|n| n - 1);
+    let at = |line: Option<u32>, column: Option<u32>| {
+        line.map(|line| TextPos {
+            line,
+            column: column.unwrap_or(0),
+        })
+    };
+    if let Some(rest) = url.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let (path, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let mut path = percent_decoded(path)?;
+        // `/C:/x` is `C:/x`.
+        if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') && path.starts_with('/') {
+            path.remove(0);
+        }
+        let place = fragment.strip_prefix('L').map(|lines| {
+            let first = lines.split(['-', ',']).next().unwrap_or("");
+            let (line, column) = first.split_once('C').unwrap_or((first, ""));
+            at(number(line), number(column))
+        });
+        return match place.flatten() {
+            Some(place) => Some((PathBuf::from(path), Some(place))),
+            None => Some(bare_path(&path).unwrap_or((PathBuf::from(path), None))),
+        };
+    }
+    if url.contains("://") {
+        return None;
+    }
+    bare_path(url)
+}
+
+/// A path with an optional `(12,5)`, `(12)`, `:12:5` or `:12` after it.
+fn bare_path(text: &str) -> Option<(PathBuf, Option<TextPos>)> {
+    let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).map(|n| n - 1);
+    let place = |line: &str, column: &str| {
+        Some(TextPos {
+            line: number(line)?,
+            column: number(column).unwrap_or(0),
+        })
+    };
+    if let Some(inner) = text.strip_suffix(')')
+        && let Some((path, inner)) = inner.rsplit_once('(')
+    {
+        let (line, column) = inner.split_once(',').unwrap_or((inner, ""));
+        if let Some(at) = place(line, column) {
+            return Some((PathBuf::from(path), Some(at)));
+        }
+    }
+    // Colons after the drive's: `C:\x.rs:12:5`.
+    let skip = if text.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
+    let parts: Vec<&str> = text[skip..].rsplitn(3, ':').collect();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (path, at) = match parts.as_slice() {
+        [column, line, path] if digits(line) && digits(column) => (*path, place(line, column)),
+        [line, rest @ ..] if digits(line) && !rest.is_empty() => {
+            let path = &text[skip..text.len() - line.len() - 1];
+            (path, place(line, ""))
+        }
+        _ => (&text[skip..], None),
+    };
+    (!path.is_empty()).then(|| (PathBuf::from(format!("{}{path}", &text[..skip])), at))
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// How deep `dir` is when it holds `path` (its number of components),
 /// comparing without regard to case or separator on Windows.
 fn within(path: &Path, dir: &Path) -> Option<usize> {
@@ -2561,6 +2713,24 @@ mod tests {
         assert!(!wheel_step(&pending, 2., 3.));
         assert!(!wheel_step(&pending, -2., 3.));
         assert!(wheel_step(&pending, -1., 3.));
+    }
+
+    #[test]
+    fn file_links_give_their_path_and_place() {
+        let at = |line, column| Some(TextPos { line, column });
+        let link = |url| file_link(url).map(|(p, at)| (p.to_string_lossy().into_owned(), at));
+        assert_eq!(
+            link("file:///C:/Users/A%20B/x.cs#L12"),
+            Some(("C:/Users/A B/x.cs".into(), at(11, 0)))
+        );
+        assert_eq!(link("file:///C:/x.cs#L12C5-L20"), Some(("C:/x.cs".into(), at(11, 4))));
+        assert_eq!(link("file:///C:/x.cs"), Some(("C:/x.cs".into(), None)));
+        assert_eq!(link(r"C:\src\a.cs(42,16)"), Some((r"C:\src\a.cs".into(), at(41, 15))));
+        assert_eq!(link(r"C:\src\a.cs(42)"), Some((r"C:\src\a.cs".into(), at(41, 0))));
+        assert_eq!(link("D:/x/b.rs:12:5"), Some(("D:/x/b.rs".into(), at(11, 4))));
+        assert_eq!(link("D:/x/b.rs:12"), Some(("D:/x/b.rs".into(), at(11, 0))));
+        assert_eq!(link(r"E:\c.txt"), Some((r"E:\c.txt".into(), None)));
+        assert_eq!(link("https://example.com/a.rs"), None);
     }
 
     #[test]

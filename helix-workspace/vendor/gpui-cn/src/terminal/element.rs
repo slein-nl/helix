@@ -162,7 +162,7 @@ impl RenderOnce for Terminal {
             }))
             .when(hovered, Styled::cursor_pointer)
             .on_modifiers_changed(update(&state, |s, event: &ModifiersChangedEvent, w, cx| {
-                s.hover_link(w.mouse_position(), event.modifiers.platform, cx);
+                s.hover_link(w.mouse_position(), event.modifiers.secondary(cx), cx);
             }))
             .on_key_down(update(&state, TerminalState::on_key_down))
             .on_key_up(update(&state, TerminalState::on_key_up))

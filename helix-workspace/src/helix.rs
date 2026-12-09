@@ -89,12 +89,6 @@ struct Look {
 
 impl EventEmitter<TerminalEvent> for HelixPane {}
 
-/// The editor's focused document or its selections changed (see
-/// [`HelixPane::state`]).
-pub struct EditorChanged;
-
-impl EventEmitter<EditorChanged> for HelixPane {}
-
 impl Focusable for HelixPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -192,7 +186,6 @@ impl HelixPane {
             FromEditor::Font(font) => self.apply_font(&font, window, cx),
             FromEditor::State(state) => {
                 self.state = Some(state);
-                cx.emit(EditorChanged);
                 return;
             }
             FromEditor::Frame(frame) => {
