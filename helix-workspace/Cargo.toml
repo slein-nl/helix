@@ -26,6 +26,6 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 # AF_UNIX sockets on Windows 10+, as WezTerm uses for its GUI socket.
 uds_windows = "1.2"
 
-# Local ConPTY exit and grid border fixes (see vendor/README.md).
+# Local terminal patches are documented in vendor/README.md.
 [patch.crates-io]
 gpui-cn = { path = "vendor/gpui-cn" }

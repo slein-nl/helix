@@ -57,6 +57,10 @@ pub enum TerminalEvent {
     /// started, or the shell back at its prompt; read it with
     /// `foreground`.
     ForegroundChanged,
+    /// A link was clicked with Ctrl (Cmd on macOS) held, and the host
+    /// handles links (see [`TerminalState::set_host_links`]): an OSC 8 or
+    /// bare URL, or an absolute file path as it stands in the text.
+    LinkClicked(SharedString),
 }
 
 /// Colors and appearance a terminal starts with.
@@ -125,6 +129,7 @@ pub struct TerminalState {
     pub(crate) image_cache: crate::terminal::images::ImageCache,
     pressed_keys: HashSet<String>,
     right_click_passthrough: bool,
+    host_links: bool,
     hovered_link: Option<(u16, Link)>,
     scroll: ScrollAccumulator,
     pub(crate) cursor: Blink,
@@ -169,6 +174,7 @@ impl TerminalState {
             image_cache: crate::terminal::images::ImageCache::default(),
             pressed_keys: HashSet::new(),
             right_click_passthrough: true,
+            host_links: false,
             hovered_link: None,
             scroll: ScrollAccumulator::default(),
             cursor: Blink::new(),
@@ -524,6 +530,14 @@ impl TerminalState {
         self.right_click_passthrough = passthrough;
     }
 
+    /// Whether clicked links go to the host as
+    /// [`TerminalEvent::LinkClicked`] instead of the platform opener. They
+    /// do not by default. When they do, absolute file paths in the text
+    /// (`C:\src\a.rs(12,5)`) are links too.
+    pub fn set_host_links(&mut self, host: bool) {
+        self.host_links = host;
+    }
+
     fn leaves_right_click(&self, button: MouseButton, modifiers: Modifiers, _: &Window) -> bool {
         button == MouseButton::Right
             && (!self.right_click_passthrough
@@ -545,7 +559,7 @@ impl TerminalState {
         (!text.is_empty()).then_some(text)
     }
 
-    /// The link under the pointer while the platform modifier is held.
+    /// The link under the pointer while Ctrl (Cmd on macOS) is held.
     #[must_use]
     pub fn hovered_link(&self) -> Option<&str> {
         self.hovered_link
@@ -863,7 +877,7 @@ impl TerminalState {
         }
     }
 
-    /// Update the hovered link. A link is live only while the platform
+    /// Update the hovered link. A link is live only while Ctrl (Cmd)
     /// modifier is held, so dragging a selection across a URL opens nothing.
     pub(crate) fn hover_link(
         &mut self,
@@ -879,7 +893,12 @@ impl TerminalState {
                 }
                 let cell = geometry.cell_at(position);
                 let row = self.frame.rows.get(usize::from(cell.row))?;
-                links::at(row, cell.column).map(|link| (cell.row, link))
+                let link = if self.host_links {
+                    links::at_or_path(row, cell.column)
+                } else {
+                    links::at(row, cell.column)
+                };
+                link.map(|link| (cell.row, link))
             })
             .flatten();
         if found != self.hovered_link {
@@ -926,11 +945,15 @@ impl TerminalState {
         if self.leaves_right_click(event.button, event.modifiers, window) {
             return;
         }
-        if event.button == MouseButton::Left && event.modifiers.platform {
+        if event.button == MouseButton::Left && event.modifiers.secondary(cx) {
             self.hover_link(event.position, true, cx);
             if let Some((_, link)) = self.hovered_link.clone() {
                 self.selection = None;
-                cx.open_url(&link.url);
+                if self.host_links {
+                    cx.emit(TerminalEvent::LinkClicked(link.url.into()));
+                } else {
+                    cx.open_url(&link.url);
+                }
                 cx.stop_propagation();
                 return;
             }

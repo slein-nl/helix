@@ -2,15 +2,22 @@
 
 ## gpui-cn 0.9.0
 
-The crates.io release, includes a Windows fix in
-`src/terminal/pty.rs` and `src/terminal/process_windows.rs`: a ConPTY keeps
-its output pipe open after the program exits, until the pseudoconsole is
-closed, so the engine (which learns of an exit from the end of the output)
-never noticed one, and no pane closed when its program ended. A thread now
-waits on the program and closes the pseudoconsole when it ends.
+This copy carries four changes to the crates.io release.
 
-The terminal and native editor render light box-drawing characters using the same
-physical-pixel strokes so picker borders connect across cells.
+- On Windows, a thread waits for the terminal process to exit and closes
+  its ConPTY. This lets the output reader reach EOF and the pane close.
+  See `src/terminal/pty.rs` and `src/terminal/process_windows.rs`.
+- The terminal and native editor share physical-pixel strokes for light
+  box-drawing characters so picker borders connect across cells. See
+  `src/terminal/block.rs`.
+- Links open with Ctrl+click on Windows and Linux and Cmd+click on macOS.
+  Both hover and click use GPUI's secondary modifier. See
+  `src/terminal/state.rs` and `src/terminal/element.rs`.
+- With `TerminalState::set_host_links` enabled, the terminal emits
+  `TerminalEvent::LinkClicked` for links, including Windows drive paths
+  with compiler locations such as `(12,5)` or `:12:5`. hx-workspace uses
+  this event to open the file in the tab's Helix pane. See
+  `src/terminal/state.rs` and `src/terminal/links.rs`.
 
-Drop this copy, and the `[patch.crates-io]` entry in `Cargo.toml`, once
-upstream has these changes.
+Drop this copy and the `[patch.crates-io]` entry in `Cargo.toml` once
+upstream includes these changes.

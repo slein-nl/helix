@@ -88,6 +88,8 @@ pub enum Builtin {
     ResizeRight,
     ResizeUp,
     ResizeDown,
+    /// Mention the editor's selection to the tab's agent.
+    MentionSelection,
 }
 
 impl Builtin {
@@ -111,6 +113,7 @@ impl Builtin {
             "resize-right" => Self::ResizeRight,
             "resize-up" => Self::ResizeUp,
             "resize-down" => Self::ResizeDown,
+            "mention-selection" => Self::MentionSelection,
             other => {
                 let n: usize = other.strip_prefix("tab-")?.parse().ok()?;
                 (1..=9).contains(&n).then_some(Self::Tab(n - 1))?
@@ -177,6 +180,7 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ctrl-alt-shift-l", "resize-right"),
     ("ctrl-alt-shift-k", "resize-up"),
     ("ctrl-alt-shift-j", "resize-down"),
+    ("ctrl-alt-m", "mention-selection"),
 ];
 
 pub fn default_path() -> Option<PathBuf> {

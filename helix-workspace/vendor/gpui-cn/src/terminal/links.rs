@@ -42,6 +42,92 @@ pub fn at(row: &TerminalRow, column: u16) -> Option<Link> {
     explicit(row, column).or_else(|| detected(row, column))
 }
 
+/// Like [`at`], and else an absolute file path in the text (`C:\src\a.rs`),
+/// with a line and column after it as compilers write them: `(12,5)`,
+/// `(12)`, `:12:5` or `:12`. Its URL is that text as it stands; it is for a
+/// host to open, not the platform opener.
+#[must_use]
+pub fn at_or_path(row: &TerminalRow, column: u16) -> Option<Link> {
+    at(row, column).or_else(|| path(row, column))
+}
+
+fn path(row: &TerminalRow, column: u16) -> Option<Link> {
+    let text = row.text.as_ref();
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while search + 3 <= bytes.len() {
+        let start = search;
+        let drive = bytes[start].is_ascii_alphabetic()
+            && bytes[start + 1] == b':'
+            && matches!(bytes[start + 2], b'\\' | b'/')
+            && (start == 0 || !is_path_byte(bytes[start - 1]));
+        if !drive {
+            search += 1;
+            continue;
+        }
+        let mut end = start + 3;
+        while end < bytes.len() && is_path_byte(bytes[end]) {
+            end += 1;
+        }
+        let end = start + trim_trailing(&text[start..end]).len();
+        let end = end + location_len(&text[end..]);
+        if end - start <= MAX_URL
+            && let Some(columns) = columns_for(row, start..end)
+            && columns.contains(&column)
+        {
+            return Some(Link {
+                url: text[start..end].to_string(),
+                columns,
+            });
+        }
+        search = end.max(start + 1);
+    }
+    None
+}
+
+/// What may be in a path: not space, quotes, brackets or the characters
+/// Windows forbids in names.
+fn is_path_byte(byte: u8) -> bool {
+    !byte.is_ascii_whitespace()
+        && !byte.is_ascii_control()
+        && !matches!(
+            byte,
+            b'"' | b'\'' | b'<' | b'>' | b'|' | b'*' | b'?' | b'(' | b')' | b'[' | b']' | b':' | b'`'
+        )
+}
+
+/// The length of a line and column at the start of `rest`: `(12,5)`,
+/// `(12)`, `:12:5`, `:12`, or nothing.
+fn location_len(rest: &str) -> usize {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    if let Some(inner) = rest.strip_prefix('(') {
+        let line = digits(inner);
+        let mut len = line;
+        if line > 0 && inner[len..].starts_with(',') {
+            let column = digits(&inner[len + 1..]);
+            if column > 0 {
+                len += 1 + column;
+            }
+        }
+        return if line > 0 && inner[len..].starts_with(')') { len + 2 } else { 0 };
+    }
+    if let Some(inner) = rest.strip_prefix(':') {
+        let line = digits(inner);
+        if line == 0 {
+            return 0;
+        }
+        let mut len = 1 + line;
+        if let Some(after) = rest[len..].strip_prefix(':') {
+            let column = digits(after);
+            if column > 0 {
+                len += 1 + column;
+            }
+        }
+        return len;
+    }
+    0
+}
+
 fn explicit(row: &TerminalRow, column: u16) -> Option<Link> {
     let cell = row
         .cells
@@ -177,6 +263,22 @@ mod tests {
             .collect();
         row.cells = Arc::from(cells);
         row
+    }
+
+    #[test]
+    fn absolute_paths_are_found_with_their_line_and_column() {
+        let r = row(r"C:\src\a.cs(42,16): warning CS0414");
+        let link = at_or_path(&r, 5).unwrap();
+        assert_eq!(link.url, r"C:\src\a.cs(42,16)");
+        assert_eq!(link.columns, 0..18);
+        assert!(at_or_path(&r, 25).is_none());
+        assert!(at(&r, 5).is_none());
+
+        let r = row(r"see D:/x/b.rs:12:5, and E:\c.txt.");
+        assert_eq!(at_or_path(&r, 6).unwrap().url, "D:/x/b.rs:12:5");
+        assert_eq!(at_or_path(&r, 26).unwrap().url, r"E:\c.txt");
+        // Not a drive: the colon is inside a word.
+        assert!(at_or_path(&row(r"abc:\x"), 3).is_none());
     }
 
     #[test]
