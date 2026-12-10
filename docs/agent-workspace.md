@@ -270,6 +270,11 @@ placeholders take the item's fields. `"command": "stack"` and `"tabs"` are
 built-in pickers. `{ "panel": { "command": [argv] } }` toggles a panel over
 the panes filled by that provider (Esc clears its search, then closes it;
 arrows move and fold, Enter opens, other keys go to the provider).
+`"powershell_host": true` runs the bindings' `powershell.exe -File` scripts,
+pickers' included, in one Windows PowerShell the window keeps running: a
+fresh one takes a second or more to start, a warm one runs a parsed script in
+milliseconds. A script that fails and writes an error shows it on the status
+line.
 `"appearance"` sets the look: the terminals' font, size, padding, cursor
 and colours, the window's own colours, session status colours and the
 title bar (custom or system); see `src/theme.rs` for every setting.

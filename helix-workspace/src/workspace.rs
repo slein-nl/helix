@@ -23,6 +23,7 @@ use crate::config::{Builtin, Config, KeyAction, Pick, PickSource, fill};
 use crate::helix::{HelixLaunch, HelixPane};
 use crate::ide;
 use crate::panel::{Panel, PanelEvent};
+use crate::pshost::{self, PsHost};
 use crate::session::{Saved, SavedPane, SavedTab};
 use crate::theme::{Cursor, Theme};
 use crate::layout::{Axis, Node};
@@ -227,6 +228,8 @@ pub struct Workspace {
     requester: ide::Requester,
     /// Each terminal pane's IDE server, which Claude Code connects to.
     ide: HashMap<PaneId, ide::Server>,
+    /// Where bindings' PowerShell scripts run, when the config says so.
+    powershell: Option<PsHost>,
     _requests: Task<()>,
 }
 
@@ -268,6 +271,11 @@ impl Workspace {
                 let _ = reply.send(response).await;
             }
         });
+        let powershell = settings.powershell_host.then(|| {
+            let host = PsHost::new();
+            host.warm();
+            host
+        });
         let notice = (!settings.errors.is_empty())
             .then(|| format!("config: {}", settings.errors.join("; ")));
         let mut this = Self {
@@ -302,6 +310,7 @@ impl Workspace {
             shown_clock: 0,
             requester,
             ide: HashMap::new(),
+            powershell,
             _requests,
         };
         let restored = startup
@@ -1182,6 +1191,24 @@ impl Workspace {
     /// Start a program for a binding or a picked item, with the window's
     /// socket and the focused pane in its environment.
     fn run(&mut self, argv: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(job) = self.powershell_job(&argv) {
+            let result = self.powershell.as_ref().expect("checked").ask(job);
+            cx.spawn(async move |this, cx| {
+                // A script that fails and says why shows it on the status line.
+                let problem = match result.recv().await {
+                    Ok(Err(e)) => Some(e),
+                    Ok(Ok(reply)) if reply.code != 0 && !reply.err.trim().is_empty() => {
+                        Some(reply.err.trim().to_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(problem) = problem {
+                    let _ = this.update(cx, |this, cx| this.show_notice(problem, cx));
+                }
+            })
+            .detach();
+            return;
+        }
         let Some((program, args)) = argv.split_first() else {
             return;
         };
@@ -1196,6 +1223,26 @@ impl Workspace {
             }
             Err(e) => self.show_notice(format!("{program}: {e}"), cx),
         }
+    }
+
+    /// `argv` for the PowerShell host, when there is one and `argv` runs a
+    /// script it can: with the environment and directory `command` gives.
+    fn powershell_job(&self, argv: &[String]) -> Option<pshost::Job> {
+        self.powershell.as_ref()?;
+        let (script, args) = pshost::script_of(argv)?;
+        let mut env = vec![
+            (SOCKET_ENV.to_owned(), Some(self.socket.to_string_lossy().into_owned())),
+            (PANE_ENV.to_owned(), self.focused_pane().map(|p| p.to_string())),
+        ];
+        if let Some(path) = path_with_exe_dir() {
+            env.push(("PATH".into(), Some(path)));
+        }
+        Some(pshost::Job {
+            script,
+            args,
+            env,
+            cwd: self.settings.dir.clone().unwrap_or_else(|| self.launch_dir.clone()),
+        })
     }
 
     fn command(&self, program: &str, args: &[String]) -> std::process::Command {
@@ -1268,11 +1315,26 @@ impl Workspace {
                 }
             }
             PickSource::Command(argv) => {
-                let (program, args) = argv.split_first().expect("checked when loading");
-                let mut command = self.command(program, args);
                 let label = pick.label.clone();
                 let template = pick.run.clone();
-                let output = cx.background_spawn(async move { command.output() });
+                let output: Task<Result<(String, String), String>> =
+                    if let Some(job) = self.powershell_job(argv) {
+                        let result = self.powershell.as_ref().expect("checked").ask(job);
+                        cx.background_spawn(async move {
+                            let reply = result.recv().await.map_err(|_| "PowerShell host stopped".to_owned())??;
+                            Ok((reply.out, reply.err))
+                        })
+                    } else {
+                        let (program, args) = argv.split_first().expect("checked when loading");
+                        let mut command = self.command(program, args);
+                        cx.background_spawn(async move {
+                            let out = command.output().map_err(|e| e.to_string())?;
+                            Ok((
+                                String::from_utf8_lossy(&out.stdout).into_owned(),
+                                String::from_utf8_lossy(&out.stderr).into_owned(),
+                            ))
+                        })
+                    };
                 picker.loading = Some(cx.spawn_in(window, async move |this, cx| {
                     let output = output.await;
                     let _ = this.update_in(cx, |this, _, cx| {
@@ -1288,7 +1350,7 @@ impl Workspace {
 
     fn fill_picker(
         &mut self,
-        output: std::io::Result<std::process::Output>,
+        output: Result<(String, String), String>,
         label: &str,
         template: &[String],
         cx: &mut Context<Self>,
@@ -1298,13 +1360,11 @@ impl Workspace {
         };
         picker.loading = None;
         let parsed = output
-            .map_err(|e| e.to_string())
-            .and_then(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let text = text.trim().trim_start_matches('\u{feff}');
+            .and_then(|(stdout, stderr)| {
+                let text = stdout.trim().trim_start_matches('\u{feff}');
                 if text.is_empty() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!("no output{}", if err.is_empty() { String::new() } else { format!(": {}", err.trim()) }));
+                    let err = stderr.trim();
+                    return Err(format!("no output{}", if err.is_empty() { String::new() } else { format!(": {err}") }));
                 }
                 serde_json::from_str::<Value>(text).map_err(|e| format!("bad JSON: {e}"))
             });

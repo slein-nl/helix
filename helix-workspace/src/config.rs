@@ -31,6 +31,10 @@
 //! `{ "panel": { "command": [...] } }` toggles a panel over the panes whose
 //! tree comes from that program (see `panel.rs` for what it speaks).
 //!
+//! `"powershell_host": true` runs the bindings' `powershell.exe -File`
+//! scripts in one PowerShell kept running, which starts them in
+//! milliseconds instead of a second or more (see `pshost.rs`).
+//!
 //! `"appearance"` sets fonts, colours and the title bar (see `theme.rs`);
 //! an including file's settings merge over the included one's.
 
@@ -142,6 +146,9 @@ pub struct Config {
     pub dir: Option<PathBuf>,
     /// Restore the last session on start (`"restore": false` turns it off).
     pub restore: bool,
+    /// Run bindings' `powershell.exe -File` scripts in one PowerShell kept
+    /// running (`"powershell_host": true`, see `pshost.rs`).
+    pub powershell_host: bool,
     /// Fonts, colours and the title bar (`"appearance"`, see `theme.rs`).
     pub theme: Theme,
     /// Problems found while loading, shown on the bar.
@@ -210,6 +217,7 @@ pub fn load(path: Option<&Path>) -> Config {
     let mut config = Config {
         dir,
         restore: raw.get("restore").and_then(Value::as_bool).unwrap_or(true),
+        powershell_host: raw.get("powershell_host").and_then(Value::as_bool).unwrap_or(false),
         ..Config::default()
     };
     if let Some(shell) = raw.get("shell") {

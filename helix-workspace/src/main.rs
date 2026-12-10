@@ -5,6 +5,7 @@ mod helix;
 mod ide;
 mod layout;
 mod panel;
+mod pshost;
 mod session;
 mod theme;
 mod workspace;
