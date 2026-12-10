@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
+mod folder_picker;
+mod folders;
 mod helix;
 mod ide;
 mod layout;
@@ -14,8 +16,7 @@ use std::env;
 use std::path::PathBuf;
 
 use gpui_cn::terminal::{
-    TerminalAppearance, TerminalColors, TerminalConfig, default_key_bindings,
-    frame::Rgb,
+    TerminalAppearance, TerminalColors, TerminalConfig, default_key_bindings, frame::Rgb,
 };
 use gpui_kit::{prelude::*, *};
 use hx_workspace::{Response, socket_path};
@@ -29,13 +30,16 @@ fn colors(theme: &theme::Theme) -> TerminalColors {
     theme.palette.iter().enumerate().fold(
         TerminalColors::new(rgb(theme.foreground), rgb(theme.background))
             .with_cursor(rgb(theme.cursor_color))
-            .with_selection(rgb(theme.selection_background), rgb(theme.selection_foreground)),
+            .with_selection(
+                rgb(theme.selection_background),
+                rgb(theme.selection_foreground),
+            ),
         |colors, (index, &color)| colors.with_palette_entry(index as u8, rgb(color)),
     )
 }
 
 fn appearance(theme: &theme::Theme) -> TerminalAppearance {
-    TerminalAppearance::default()
+    let appearance = TerminalAppearance::default()
         .with_font_family(theme.font_family.clone())
         // Points at 96 DPI; GPUI sizes are logical pixels.
         .with_font_size(px(theme.font_size * 96.0 / 72.0))
@@ -43,7 +47,64 @@ fn appearance(theme: &theme::Theme) -> TerminalAppearance {
         // No cursor shape here: the appearance's would override the one a
         // program asks for. Terminals start with the theme's instead (see
         // `workspace::DefaultCursor`), and Helix sets its own.
-        .with_cursor_blink(Some(theme.cursor_blink))
+        .with_cursor_blink(Some(theme.cursor_blink));
+    resolve_grid_font(appearance)
+}
+
+// Resolve Linux font aliases before GPUI measures and paints either grid.
+fn resolve_grid_font(appearance: TerminalAppearance) -> TerminalAppearance {
+    #[cfg(target_os = "linux")]
+    if let Some((family, weight)) = appearance
+        .font_family()
+        .and_then(|name| system_grid_font(name))
+    {
+        return appearance.with_font_family(family).with_font_weight(weight);
+    }
+    appearance
+}
+
+#[cfg(target_os = "linux")]
+fn system_grid_font(name: &str) -> Option<(String, FontWeight)> {
+    // Escape the family as a literal Fontconfig pattern component. When a
+    // configured family is missing, let the system choose its monospace face.
+    let mut pattern = String::new();
+    for ch in name.chars() {
+        if matches!(ch, '\\' | ':' | ',' | '-') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str(",monospace");
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}\n%{weight}\n", "--", &pattern])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let mut lines = text.lines();
+    let family = lines.next()?.to_owned();
+    let weight: i32 = lines.next()?.parse().ok()?;
+    // Fontconfig uses its own weight scale. GPUI takes OpenType weights.
+    let weights: [(i32, u16); 12] = [
+        (0, 100),
+        (40, 200),
+        (50, 300),
+        (55, 350),
+        (75, 380),
+        (80, 400),
+        (100, 500),
+        (180, 600),
+        (200, 700),
+        (205, 800),
+        (210, 900),
+        (215, 1000),
+    ];
+    let (_, weight) = weights
+        .into_iter()
+        .min_by_key(|(fc, _)| weight.abs_diff(*fc))?;
+    Some((family, FontWeight(f32::from(weight))))
 }
 
 fn main() -> std::process::ExitCode {
@@ -92,8 +153,6 @@ fn report(message: &str) {
 }
 
 fn start() -> Result<(), Box<dyn std::error::Error>> {
-    // hx-workspace [--config PATH] [PROGRAM ARGS...]: the first tab runs
-    // PROGRAM, else the config's tab program, else the shell.
     let mut args = env::args_os().skip(1).peekable();
     let mut config_path = config::default_path();
     let mut fresh = false;
@@ -109,35 +168,63 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
-    let argv = args
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| "terminal arguments must be Unicode")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = args.collect::<Vec<_>>();
+    let launch_dir = env::current_dir()?;
     let settings = config::load(config_path.as_deref());
-    // A program on the command line starts a one-off window: it neither
-    // restores the last session nor saves over it.
-    let session = (argv.is_empty() && settings.restore).then(session::path);
-    let restore = session
-        .as_deref()
-        .filter(|_| !fresh)
-        .and_then(session::load);
-    let startup = match (&settings.tab, argv.is_empty()) {
-        (Some(tab), true) => Startup {
-            argv: tab.argv.clone(),
-            cwd: tab.cwd.clone(),
-            restore,
-            session,
-        },
-        _ => Startup {
+    let dir = match args.as_slice() {
+        [flag, path] if flag == "--workspace" => Some(folders::root(&PathBuf::from(path))?),
+        [flag, ..] if flag == "--workspace" => {
+            return Err("--workspace requires one directory".into());
+        }
+        [path] if PathBuf::from(path).is_dir() => Some(folders::root(&PathBuf::from(path))?),
+        _ => None,
+    };
+    let (selected_profile, profile_child) = std::sync::mpsc::channel();
+    let startup = if let Some(dir) = dir {
+        if let Some(child) = folders::launch_profile(&settings, &dir, fresh)? {
+            return wait_for_profile(child);
+        }
+        Startup::Folder { dir, fresh }
+    } else if args.is_empty() {
+        let session = settings.restore.then(session::path);
+        if let Some(tab) = &settings.tab {
+            Startup::Program {
+                argv: tab.argv.clone(),
+                cwd: tab.cwd.clone(),
+                session,
+                fresh,
+            }
+        } else if env::var_os("HX_WORKSPACE_SESSION").is_some() {
+            Startup::Program {
+                argv: vec![],
+                cwd: None,
+                session,
+                fresh,
+            }
+        } else {
+            Startup::Picker {
+                fresh,
+                selected_profile,
+            }
+        }
+    } else {
+        if args.first().is_some_and(|s| s == "--") {
+            args.remove(0);
+        }
+        let argv = args
+            .into_iter()
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| "terminal arguments must be Unicode")
+            })
+            .collect::<Result<_, _>>()?;
+        Startup::Program {
             argv,
             cwd: None,
-            restore,
-            session,
-        },
+            session: None,
+            fresh,
+        }
     };
-    let launch_dir = env::current_dir()?;
 
     // Control requests arrive on connection threads and are answered by the
     // window on the UI thread.
@@ -190,14 +277,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_window_title("Helix Workspace");
                 cx.new(|cx| {
                     let workspace = Workspace::new(
-                        launch_dir,
-                        socket,
-                        settings,
-                        startup,
-                        config,
-                        requests,
-                        requester,
-                        window,
+                        launch_dir, socket, settings, startup, config, requests, requester, window,
                         cx,
                     );
                     cx.on_release(|workspace: &mut Workspace, cx| workspace.close_all(cx))
@@ -208,5 +288,16 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             .expect("could not open the GPUI terminal window");
             cx.activate(true);
         });
+    if let Ok(child) = profile_child.try_recv() {
+        return wait_for_profile(child);
+    }
+    Ok(())
+}
+
+fn wait_for_profile(mut child: std::process::Child) -> Result<(), Box<dyn std::error::Error>> {
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!("Workspace launcher exited with {status}").into());
+    }
     Ok(())
 }

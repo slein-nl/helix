@@ -64,6 +64,10 @@ pub fn path() -> PathBuf {
     if let Some(path) = std::env::var_os("HX_WORKSPACE_SESSION") {
         return path.into();
     }
+    state_dir().join("session.json")
+}
+
+pub fn state_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -72,7 +76,7 @@ pub fn path() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
     }
     .unwrap_or_else(std::env::temp_dir);
-    base.join("hx-workspace").join("session.json")
+    base.join("hx-workspace")
 }
 
 /// The saved arrangement, if there is one worth restoring.
@@ -86,12 +90,19 @@ pub fn load(path: &Path) -> Option<Saved> {
 /// leaves the previous one.
 pub fn store(path: &Path, mut saved: Saved) -> std::io::Result<()> {
     saved.version = VERSION;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec_pretty(&saved)?)?;
-    std::fs::rename(&temp, path)
+    write_json(path, &saved)
+}
+
+pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

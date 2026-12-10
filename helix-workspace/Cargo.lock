@@ -2755,6 +2755,8 @@ dependencies = [
  "helix-pane-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tungstenite",
  "uds_windows",
 ]

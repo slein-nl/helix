@@ -10,14 +10,14 @@
 //!   "cursor": "bar",
 //!   "cursor-blink": false,
 //!   "foreground": "#CCCCCC",
-//!   "background": "#0C0C0C",
+//!   "background": "#000000",
 //!   "cursor-color": "#FFFFFF",
 //!   "selection-foreground": "#0C0C0C",
 //!   "selection-background": "#FFFFFF",
 //!   "palette": ["#0C0C0C", "#C50F1F", "…16 colours, ANSI order"],
 //!   "ui-font-family": "Segoe UI",
 //!   "titlebar": "custom",
-//!   "colors": { "bar": "#202020", "accent": "#3A96DD", "red": "#E74856" },
+//!   "colors": { "bar": "#000000", "accent": "#3A96DD", "red": "#E74856" },
 //!   "status-colors": { "working": "#3B78FF", "reviewing": "#B4009E" }
 //! }
 //! ```
@@ -76,8 +76,8 @@ const CAMPBELL: [u32; 16] = [
 ];
 
 const COLORS: &[(&str, u32)] = &[
-    ("background", 0x0C0C0C),
-    ("bar", 0x202020),
+    ("background", 0x000000),
+    ("bar", 0x000000),
     ("card", 0x2A2A2A),
     ("card-active", 0x3A3A3A),
     ("accent", 0x3A96DD),
@@ -88,7 +88,7 @@ const COLORS: &[(&str, u32)] = &[
     ("dim", 0x767676),
     ("error", 0xE74856),
     ("status", 0x555555),
-    ("panel-background", 0x141414),
+    ("panel-background", 0x000000),
     ("panel-selected", 0x2C3E50),
     ("panel-border", 0x333333),
     ("panel-text", 0xCCCCCC),
@@ -133,7 +133,7 @@ impl Default for Theme {
             cursor: Cursor::Bar,
             cursor_blink: false,
             foreground: 0xCCCCCC,
-            background: 0x0C0C0C,
+            background: 0x000000,
             cursor_color: 0xFFFFFF,
             selection_foreground: 0x0C0C0C,
             selection_background: 0xFFFFFF,
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(theme.cursor, Cursor::Block);
         assert_eq!(theme.background, 0x101010);
         assert_eq!(theme.color("accent"), 0xFF0000);
-        assert_eq!(theme.color("bar"), 0x202020);
+        assert_eq!(theme.color("bar"), 0x000000);
         assert!(theme.system_titlebar);
         assert_eq!(theme.palette, CAMPBELL);
         assert_eq!(theme.status_color("reviewing now"), 0x00FF00);
