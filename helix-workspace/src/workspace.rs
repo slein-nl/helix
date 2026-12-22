@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -27,6 +28,17 @@ use crate::pshost::{self, PsHost};
 use crate::session::{Saved, SavedPane, SavedTab};
 use crate::theme::{Cursor, Theme};
 use crate::layout::{Axis, Node};
+
+// A PTY carries text. Paste a local path so attachment-aware clients can open the
+// image themselves. The pane owns the file until its process has finished.
+fn clipboard_image_path(image: &gpui_kit::Image) -> std::io::Result<tempfile::TempPath> {
+    let mut file = tempfile::Builder::new()
+        .prefix("hx-clipboard-")
+        .suffix(&format!(".{}", image.format.extension()))
+        .tempfile()?;
+    file.write_all(&image.bytes)?;
+    Ok(file.into_temp_path())
+}
 
 pub type Ask = (Request, async_channel::Sender<Response>);
 
@@ -132,6 +144,7 @@ struct Pane {
     owner: Option<PaneId>,
     label: String,
     meta: BTreeMap<String, String>,
+    pasted_images: Vec<tempfile::TempPath>,
     _events: Subscription,
 }
 
@@ -667,6 +680,7 @@ impl Workspace {
                 owner: None,
                 label: String::new(),
                 meta: BTreeMap::new(),
+                pasted_images: Vec::new(),
                 _events,
             },
         );
@@ -947,6 +961,21 @@ impl Workspace {
             }
             TerminalEvent::TitleChanged | TerminalEvent::Exited(_) | TerminalEvent::Failed(_) => {
                 cx.notify()
+            }
+            TerminalEvent::ImagePasted(image) => {
+                let Some(pane) = self.panes.get_mut(&pane) else {
+                    return;
+                };
+                let PaneView::Terminal(terminal) = &pane.view else {
+                    return;
+                };
+                match clipboard_image_path(image) {
+                    Ok(path) => {
+                        terminal.update(cx, |t, cx| t.paste_text(path.to_string_lossy(), cx));
+                        pane.pasted_images.push(path);
+                    }
+                    Err(e) => self.show_notice(format!("Could not paste clipboard image: {e}"), cx),
+                }
             }
             TerminalEvent::LinkClicked(url) => self.open_link(pane, url, window, cx),
             _ => {}

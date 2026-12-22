@@ -341,6 +341,10 @@ selection, key encoding, clipboard and resizing. The terminal engine drains
 the PTY on background threads and hands the UI the latest available frame.
 [Terminal component](https://docs.rs/gpui-cn/0.9.0/gpui_cn/terminal/index.html)
 
+In a terminal pane, Ctrl+Shift+V (Cmd+V on macOS) pastes text or an image
+from the desktop clipboard. For an image, the pane pastes a temporary file
+path that Codex can attach to the prompt. Closing the pane removes the file.
+
 ### Windows
 
 The manual **Windows workspace terminal** action builds a release executable,

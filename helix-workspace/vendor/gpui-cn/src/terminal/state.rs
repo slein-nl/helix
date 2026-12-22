@@ -39,6 +39,8 @@ pub enum TerminalEvent {
     Bell,
     /// The program wrote to the clipboard through OSC 52.
     ClipboardWritten,
+    /// A user pasted an image for the host to make available to the program.
+    ImagePasted(Arc<gpui_kit::Image>),
     /// The program asked for a desktop notification.
     Notification {
         /// The title, possibly empty.
@@ -632,10 +634,18 @@ impl TerminalState {
         self.send(TerminalInput::Text("\u{c}".to_owned()), cx);
     }
 
-    /// Paste the clipboard text.
+    /// Paste clipboard text, or pass an image to the host.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             self.paste_text(text, cx);
+        } else if let Some(image) = item.into_entries().find_map(|entry| match entry {
+            gpui_kit::ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        }) {
+            cx.emit(TerminalEvent::ImagePasted(Arc::new(image)));
         }
     }
 
