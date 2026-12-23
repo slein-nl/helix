@@ -324,7 +324,10 @@ Control auto save behavior.
 ### `[editor.file-watcher]` Section
 
 Watch the workspace for changes made outside of Helix (another editor, `git checkout`,
-code generators, AI agents, ...).
+code generators, AI agents, ...). Helix starts the watcher in the background and
+checks open files for changes once registration finishes. It skips the home
+directory and filesystem roots even when they contain workspace markers. On Linux,
+the watcher does not follow directory symlinks inside the workspace.
 
 | Key | Description | Default |
 |--|--|---------|

@@ -1544,7 +1544,7 @@ impl Editor {
             self.file_watcher = None;
             return;
         }
-        let (root, is_cwd) = helix_loader::find_workspace();
+        let (root, _) = helix_loader::find_workspace();
         if self
             .file_watcher
             .as_ref()
@@ -1552,20 +1552,7 @@ impl Editor {
         {
             return;
         }
-        // Don't recursively watch the whole home directory (or a drive root) when
-        // Helix was started outside of any project.
-        let is_home = helix_stdx::path::home_dir().is_ok_and(|home| home == root);
-        if is_cwd && (root.parent().is_none() || is_home) {
-            self.file_watcher = None;
-            return;
-        }
-        self.file_watcher = match crate::file_watcher::FileWatcher::new(root) {
-            Ok(watcher) => Some(watcher),
-            Err(err) => {
-                log::warn!("failed to start file watcher: {err}");
-                None
-            }
-        };
+        self.file_watcher = crate::file_watcher::FileWatcher::start(root);
     }
 
     pub fn clear_idle_timer(&mut self) {
@@ -2749,13 +2736,25 @@ impl Editor {
                 Some(event) = self.debug_adapters.incoming.next() => {
                     return EditorEvent::DebuggerEvent(event)
                 }
-                Some(changes) = async {
+                event = async {
                     match self.file_watcher.as_mut() {
-                        Some(watcher) => watcher.changes.recv().await,
+                        Some(watcher) => watcher.events.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    return EditorEvent::FilesChanged(changes)
+                    use crate::file_watcher::WatchEvent;
+                    match event {
+                        Some(WatchEvent::Changes(changes)) => return EditorEvent::FilesChanged(changes),
+                        Some(WatchEvent::Ready(reply)) => {
+                            let root = self.file_watcher.as_ref().unwrap().root();
+                            let files = self.documents().filter_map(|doc| {
+                                let path = doc.path()?;
+                                path.starts_with(root).then(|| (path.to_owned(), doc.last_saved_time()))
+                            }).collect();
+                            let _ = reply.send(files);
+                        }
+                        None => self.file_watcher = None,
+                    }
                 }
 
                 _ = helix_event::redraw_requested() => {
