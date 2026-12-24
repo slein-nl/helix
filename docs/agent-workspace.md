@@ -179,6 +179,8 @@ visible. The window closes with its last pane.
 | Key | Action |
 | --- | --- |
 | Ctrl+Alt+N | New tab |
+| Ctrl+Alt+E | Focus the tab's native Helix editor or open one on the right |
+| Ctrl+Alt+Shift+R | Restore the active tab's editor layout and clear zoom |
 | Ctrl+Alt+V, Ctrl+Alt+Shift+V | Split the focused pane right or down |
 | Ctrl+Alt+H/J/K/L | Focus the pane in a direction |
 | Ctrl+Alt+Z | Zoom the focused pane |
@@ -187,6 +189,32 @@ visible. The window closes with its last pane.
 | Ctrl+Tab, Ctrl+Shift+Tab | Next or previous card on the bar |
 | Alt+1 to Alt+9 | Go to a card by position (Ctrl+Alt+digit is AltGr) |
 | Ctrl+Alt+M | Mention the editor's selection to the tab's Claude Code, and focus it |
+
+**Recovering an editor.** `open-editor` reveals an existing editor, including
+one in a hidden stack member. If the editor was closed, it opens a fresh
+Helix file picker in a full-height column on the right. Closing an editor
+ends its process, so the new editor cannot recover unsaved buffers.
+
+`restore-layout` also moves an existing editor (with its stack) to the right,
+resets its width, and keeps focus on the current pane when possible. With
+two terminals on the left it puts the owned shell below its owner, or the
+second terminal below the first. More complex splits on the left stay intact.
+Parked panes stay parked. Neither action restarts running panes.
+
+The default editor width is 50% of the tab. The lower terminal takes 35% of
+the left column's height. Profiles can set both percentages from 5 to 95.
+
+```json
+{
+  "layout": { "editor-percent": 60, "terminal-percent": 35 }
+}
+```
+
+By default a new editor opens in the workspace directory. A launcher can
+set an absolute `editor-cwd` on the agent pane when assigning a worktree.
+Fields prefixed with `editor-meta.` on that pane are copied to the new
+editor without the prefix. For example, `hxw meta editor-cwd=/code/review
+editor-meta.task=42` gives the new editor the metadata `task=42`.
 
 `hxw`, built beside it and put first on every pane's PATH, controls the
 window over a Unix domain socket. Each pane gets `HX_WORKSPACE_SOCKET` and

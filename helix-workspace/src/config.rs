@@ -73,6 +73,8 @@ pub enum PickSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
     NewTab,
+    OpenEditor,
+    RestoreLayout,
     SplitRight,
     SplitDown,
     ClosePane,
@@ -100,6 +102,8 @@ impl Builtin {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "new-tab" => Self::NewTab,
+            "open-editor" => Self::OpenEditor,
+            "restore-layout" => Self::RestoreLayout,
             "split-right" => Self::SplitRight,
             "split-down" => Self::SplitDown,
             "close-pane" => Self::ClosePane,
@@ -132,6 +136,21 @@ pub struct Program {
     pub cwd: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub editor: f32,
+    pub terminal: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            editor: 0.5,
+            terminal: 0.35,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     /// What splits and plain new panes run; the platform shell when empty.
@@ -143,6 +162,7 @@ pub struct Config {
     /// The `hx-pane` program (and leading arguments) for Helix panes; by
     /// default the one beside this executable, else on the PATH.
     pub helix: Vec<String>,
+    pub layout: Layout,
     pub keys: Vec<(Keystroke, KeyAction)>,
     /// Where commands from bindings run.
     pub dir: Option<PathBuf>,
@@ -159,6 +179,8 @@ pub struct Config {
 
 const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ctrl-alt-n", "new-tab"),
+    ("ctrl-alt-e", "open-editor"),
+    ("ctrl-alt-shift-r", "restore-layout"),
     ("ctrl-alt-v", "split-right"),
     ("ctrl-alt-shift-v", "split-down"),
     ("ctrl-alt-x", "close-pane"),
@@ -227,6 +249,19 @@ pub fn load(path: Option<&Path>) -> Config {
     }
     if let Some(helix) = raw.get("helix") {
         config.helix = strings(helix);
+    }
+    if let Some(layout) = raw.get("layout") {
+        for (key, share) in [
+            ("editor-percent", &mut config.layout.editor),
+            ("terminal-percent", &mut config.layout.terminal),
+        ] {
+            if let Some(value) = layout.get(key) {
+                match value.as_u64() {
+                    Some(n @ 5..=95) => *share = n as f32 / 100.,
+                    _ => errors.push(format!("layout.{key} needs a percentage from 5 to 95")),
+                }
+            }
+        }
     }
     if let Some(tab) = raw.get("tab") {
         config.tab = Some(Program {
@@ -309,7 +344,9 @@ fn read(path: &Path, into: &mut serde_json::Map<String, Value>, errors: &mut Vec
     for (key, value) in map {
         match (into.get_mut(&key), value) {
             // Merge key maps so an including file adds bindings.
-            (Some(Value::Object(existing)), Value::Object(more)) if key == "keys" || key == "folder-launchers" => {
+            (Some(Value::Object(existing)), Value::Object(more))
+                if matches!(key.as_str(), "keys" | "folder-launchers" | "layout") =>
+            {
                 existing.extend(more);
             }
             // And appearance, its colour maps included, setting by setting.
@@ -480,6 +517,29 @@ pub fn fill(template: &[String], item: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_bindings_and_layout() {
+        let defaults = load(None);
+        for (binding, action) in [
+            ("ctrl-alt-e", Builtin::OpenEditor),
+            ("ctrl-alt-shift-r", Builtin::RestoreLayout),
+        ] {
+            let key = Keystroke::parse(binding).unwrap();
+            assert!(defaults.keys.contains(&(key, KeyAction::Builtin(action))));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"layout": {"editor-percent": 60, "terminal-percent": 0}}"#,
+        )
+        .unwrap();
+        let config = load(Some(&path));
+        assert_eq!(config.layout.editor, 0.6);
+        assert_eq!(config.layout.terminal, defaults.layout.terminal);
+        assert_eq!(config.errors.len(), 1);
+    }
 
     #[test]
     fn placeholders() {

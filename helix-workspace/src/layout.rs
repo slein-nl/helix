@@ -86,6 +86,45 @@ impl Node {
         }
     }
 
+    /// Put the editor beside the whole tab. Keep a stack together, including
+    /// any splits inside its members, when moving an existing editor.
+    pub fn editor_right(
+        &self,
+        editor: PaneId,
+        width: f32,
+        terminal: Option<(PaneId, f32)>,
+    ) -> Node {
+        fn column(root: &Node, editor: PaneId) -> Option<&Node> {
+            match root {
+                Node::Split { first, second, .. } => {
+                    column(first, editor).or_else(|| column(second, editor))
+                }
+                _ => root.contains(editor).then_some(root),
+            }
+        }
+        let right = column(self, editor).cloned().unwrap_or(Node::Leaf(editor));
+        let Some(mut left) = self.remap(&|id| (!right.contains(id)).then_some(id)) else {
+            return right;
+        };
+        // Reset the agent/shell split only for the simple two-pane column.
+        // A more elaborate layout on the left belongs to the user.
+        if let Some((shell, height)) = terminal
+            && let Node::Split { first, second, .. } = &left
+            && let (Node::Leaf(a), Node::Leaf(b)) = (&**first, &**second)
+            && (*a == shell || *b == shell)
+        {
+            let top = if *a == shell { *b } else { *a };
+            left = Node::Leaf(top);
+            left.split(top, shell, Direction::Down, height);
+        }
+        Node::Split {
+            axis: Axis::Row,
+            ratio: 1. - width,
+            first: Box::new(left),
+            second: Box::new(right),
+        }
+    }
+
     /// Put `new` on the `direction` side of `target`, taking `share` of
     /// its space. False when `target` is not in the tree.
     pub fn split(&mut self, target: PaneId, new: PaneId, direction: Direction, share: f32) -> bool {
@@ -495,6 +534,56 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_editor_takes_the_whole_right_side() {
+        let mut left = Node::Leaf(1);
+        left.split(1, 2, Direction::Down, 0.25);
+        let layout = left.editor_right(3, 0.5, None);
+        assert_eq!(
+            layout.rects()[2],
+            (
+                3,
+                Rect {
+                    x: 0.5,
+                    y: 0.,
+                    w: 0.5,
+                    h: 1.
+                }
+            )
+        );
+        assert_eq!(layout.without(3), Some(left));
+    }
+
+    #[test]
+    fn restore_moves_a_nested_editor_and_resets_both_dividers() {
+        let mut root = Node::Leaf(4);
+        root.split(4, 6, Direction::Down, 0.55);
+        root.split(6, 9, Direction::Left, 0.5);
+        let restored = root.editor_right(9, 0.6, Some((6, 0.35)));
+        let mut expected = Node::Leaf(4);
+        expected.split(4, 9, Direction::Right, 0.6);
+        expected.split(4, 6, Direction::Down, 0.35);
+        assert_eq!(restored, expected);
+        assert_eq!(restored.editor_right(9, 0.6, Some((6, 0.35))), expected);
+        assert_eq!(Node::Leaf(9).editor_right(9, 0.6, None), Node::Leaf(9));
+    }
+
+    #[test]
+    fn moving_an_editor_preserves_its_stack_and_extra_panes() {
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Direction::Down, 0.4);
+        root.wrap_in_stack(2, "repos");
+        root.find_stack_mut("repos")
+            .unwrap()
+            .push_member(Node::Leaf(3), false);
+        root.split(3, 4, Direction::Down, 0.5);
+        let mut layout = root.editor_right(3, 0.5, None);
+        assert_eq!(layout.stacks(), root.stacks());
+        layout.reveal(3);
+        assert_eq!(layout.visible_panes(), vec![1, 3, 4]);
+        assert_eq!(layout.neighbor(1, Direction::Right), Some(3));
+    }
 
     #[test]
     fn split_remove_and_navigate() {

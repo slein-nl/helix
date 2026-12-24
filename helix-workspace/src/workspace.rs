@@ -50,6 +50,13 @@ enum PaneView {
 }
 
 impl PaneView {
+    fn alive(&self, cx: &App) -> bool {
+        !matches!(
+            self.status(cx),
+            TerminalStatus::Exited(_) | TerminalStatus::Failed(_)
+        ) && !self.is_closed(cx)
+    }
+
     fn close(&self, cx: &mut App) {
         match self {
             Self::Terminal(t) => t.update(cx, |t, cx| t.close(cx)),
@@ -132,6 +139,15 @@ impl PaneView {
     }
 }
 
+/// Copy only the fields the profile has designated for a new editor.
+fn editor_metadata(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    meta.iter()
+        .filter_map(|(key, value)| {
+            Some((key.strip_prefix("editor-meta.")?.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 struct Pane {
     view: PaneView,
     launch: Launch,
@@ -175,6 +191,27 @@ struct Tab {
     attention: bool,
     /// The clock when created; a pane's prompt makes its tab more recent.
     created: u64,
+}
+
+impl Tab {
+    fn show_editor(
+        &mut self,
+        editor: PaneId,
+        restore: bool,
+        width: f32,
+        terminal: Option<(PaneId, f32)>,
+    ) {
+        if restore || !self.root.contains(editor) {
+            self.root = self.root.editor_right(editor, width, terminal);
+        }
+        self.root.reveal(editor);
+        if !restore || !self.root.visible_panes().contains(&self.focused) {
+            self.focused = editor;
+        }
+        if restore || self.zoomed != Some(editor) {
+            self.zoomed = None;
+        }
+    }
 }
 
 enum Choice {
@@ -824,9 +861,9 @@ impl Workspace {
             self.show_notice("no Claude Code in this tab is connected to the window".into(), cx);
             return;
         };
-        let editor = match self.editor_for(focused, None) {
+        let editor = match self.editor_for(focused, None, cx) {
             Ok(editor) => editor,
-            Err(_) => match self.editor_for(agent, None) {
+            Err(_) => match self.editor_for(agent, None, cx) {
                 Ok(editor) => editor,
                 Err(e) => return self.show_notice(e, cx),
             },
@@ -988,7 +1025,7 @@ impl Workspace {
     fn open_link(&mut self, pane: PaneId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((path, at)) = file_link(url)
             && path.is_file()
-            && self.editor_for(pane, Some(&path)).is_ok()
+            && self.editor_for(pane, Some(&path), cx).is_ok()
         {
             let selection = at.map(|at| TextRange { start: at, end: at });
             let request = Request::Open {
@@ -1083,6 +1120,9 @@ impl Workspace {
         self.close_panel(cx);
         match builtin {
             Builtin::NewTab => self.new_tab(window, cx),
+            Builtin::OpenEditor | Builtin::RestoreLayout => {
+                self.open_editor(builtin == Builtin::RestoreLayout, window, cx);
+            }
             Builtin::MentionSelection => self.mention_selection(window, cx),
             Builtin::SplitRight => self.split_focused(Direction::Right, window, cx),
             Builtin::SplitDown => self.split_focused(Direction::Down, window, cx),
@@ -1179,6 +1219,58 @@ impl Workspace {
         };
         let pane = self.spawn(cwd, argv, window, cx);
         self.add_tab(pane);
+        self.changed(true, window, cx);
+    }
+
+    fn open_editor(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        let focused = tab.focused;
+        let terminals: Vec<_> = tab
+            .root
+            .visible_panes()
+            .into_iter()
+            .filter(|id| !self.panes[id].launch.helix)
+            .collect();
+        let layout = self.settings.layout;
+        let terminal = match terminals.as_slice() {
+            [a, b] if restore => {
+                let shell = if self.panes[a].owner == Some(*b) {
+                    *a
+                } else {
+                    *b
+                };
+                Some((shell, layout.terminal))
+            }
+            _ => None,
+        };
+        let profile = terminals
+            .iter()
+            .map(|id| &self.panes[id].meta)
+            .find_map(|meta| meta.get("editor-cwd").map(|dir| (Path::new(dir), meta)));
+        let existing = self
+            .editor_for(focused, profile.map(|(dir, _)| dir), cx)
+            .ok();
+        let editor = if let Some(editor) = existing {
+            editor
+        } else {
+            let (cwd, meta) = match profile {
+                Some((dir, meta)) if dir.is_absolute() && dir.is_dir() => {
+                    (Some(dir.to_owned()), editor_metadata(meta))
+                }
+                Some((dir, _)) => {
+                    return self
+                        .show_notice(format!("Invalid editor directory {}", dir.display()), cx);
+                }
+                None => (None, BTreeMap::new()),
+            };
+            let editor = self.spawn_helix(cwd, vec![".".into()], window, cx);
+            self.panes.get_mut(&editor).unwrap().meta = meta;
+            editor
+        };
+        self.tabs[index].show_editor(editor, restore, layout.editor, terminal);
         self.changed(true, window, cx);
     }
 
@@ -1560,8 +1652,12 @@ impl Workspace {
     /// itself when it is one; otherwise, of the Helix panes in its tab
     /// (hidden stack members too), the one started in the directory that
     /// holds `path` most closely, then one on screen, then the one shown last.
-    fn editor_for(&self, pane: PaneId, path: Option<&Path>) -> Result<PaneId, String> {
-        if matches!(self.panes[&pane].view, PaneView::Helix(_)) {
+    fn editor_for(&self, pane: PaneId, path: Option<&Path>, cx: &App) -> Result<PaneId, String> {
+        let live_editor = |id: &PaneId| {
+            let view = &self.panes[id].view;
+            matches!(view, PaneView::Helix(_)) && view.alive(cx)
+        };
+        if live_editor(&pane) {
             return Ok(pane);
         }
         let index = self
@@ -1571,7 +1667,7 @@ impl Workspace {
         let visible = root.visible_panes();
         root.panes()
             .into_iter()
-            .filter(|id| matches!(self.panes.get(id).map(|p| &p.view), Some(PaneView::Helix(_))))
+            .filter(live_editor)
             .max_by_key(|id| {
                 let depth = path
                     .and_then(|path| within(path, &self.panes[id].launch.cwd))
@@ -1816,7 +1912,7 @@ impl Workspace {
             }
             Request::Editor { pane } => {
                 self.known(pane)?;
-                let editor = self.editor_for(pane, None)?;
+                let editor = self.editor_for(pane, None, cx)?;
                 let PaneView::Helix(helix) = &self.panes[&editor].view else {
                     unreachable!("editor_for returns Helix panes");
                 };
@@ -1837,7 +1933,7 @@ impl Workspace {
                 focus,
             } => {
                 self.known(pane)?;
-                let editor = self.editor_for(pane, Some(&path))?;
+                let editor = self.editor_for(pane, Some(&path), cx)?;
                 let PaneView::Helix(helix) = &self.panes[&editor].view else {
                     unreachable!("editor_for returns Helix panes");
                 };
@@ -1917,10 +2013,7 @@ impl Workspace {
                     cwd: v.cwd(cx),
                     busy: foreground.as_ref().is_some_and(|f| !f.shell),
                     foreground,
-                    alive: !matches!(
-                        v.status(cx),
-                        TerminalStatus::Exited(_) | TerminalStatus::Failed(_)
-                    ) && !v.is_closed(cx),
+                    alive: v.alive(cx),
                     focused: focused == Some(id),
                     owner: pane.owner,
                     label: pane.label.clone(),
@@ -2845,6 +2938,48 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn opening_focuses_without_moving_and_restoring_moves_without_refocusing() {
+        let mut tab = Tab {
+            id: 1,
+            root: Node::Leaf(1),
+            focused: 1,
+            zoomed: Some(1),
+            attention: false,
+            created: 1,
+        };
+        tab.root.split(1, 2, Direction::Down, 0.3);
+        let original = tab.root.clone();
+        tab.show_editor(2, false, 0.6, None);
+        assert_eq!(tab.root, original);
+        assert_eq!(tab.focused, 2);
+        assert_eq!(tab.zoomed, None);
+
+        tab.focused = 1;
+        tab.zoomed = Some(1);
+        tab.show_editor(2, true, 0.6, None);
+        assert_eq!(tab.root.neighbor(1, Direction::Right), Some(2));
+        assert_eq!(tab.focused, 1);
+        assert_eq!(tab.zoomed, None);
+    }
+
+    #[test]
+    fn reopened_editor_gets_only_its_profile_fields() {
+        let meta = BTreeMap::from([
+            ("editor-cwd".into(), "/project".into()),
+            ("display".into(), "private".into()),
+            ("editor-meta.task".into(), "123".into()),
+            ("editor-meta.role".into(), "editor".into()),
+        ]);
+        assert_eq!(
+            editor_metadata(&meta),
+            BTreeMap::from([
+                ("task".into(), "123".into()),
+                ("role".into(), "editor".into()),
+            ])
+        );
+    }
 
     #[test]
     fn wheel_steps_once_per_notch() {
