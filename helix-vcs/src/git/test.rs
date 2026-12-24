@@ -113,6 +113,41 @@ fn comparison_revisions_are_scoped_to_each_repository() {
 }
 
 #[tokio::test]
+async fn relative_worktree_uses_the_same_paths_for_status_and_diff_bases() {
+    let repo = empty_git_repo();
+    let root = repo.path();
+    std::fs::write(root.join("file.txt"), "base\n").unwrap();
+    create_commit(root, true);
+    std::fs::write(root.join("file.txt"), "main\n").unwrap();
+    create_commit(root, true);
+    exec_git_cmd("worktree add --detach linked HEAD~1", root);
+
+    // Reproduce Git's --relative-paths layout even on older Git versions.
+    let linked = gix::path::realpath(&root.join("linked")).unwrap();
+    std::fs::write(linked.join(".git"), "gitdir: ../.git/worktrees/linked\n").unwrap();
+    std::fs::write(
+        root.join(".git/worktrees/linked/gitdir"),
+        "../../../linked/.git\n",
+    )
+    .unwrap();
+    let file = linked.join("file.txt");
+    std::fs::write(&file, "edited\n").unwrap();
+
+    let mut registry = crate::DiffProviderRegistry::default();
+    registry.add(&linked, false);
+    assert_eq!(registry.diff_base(&file).unwrap(), b"base\n");
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    registry
+        .clone()
+        .for_each_changed_file(linked.into(), move |change| sender.send(change).is_ok());
+    let change = receiver.recv().await.unwrap().unwrap();
+    assert_eq!(change.path(), file);
+    assert_eq!(registry.diff_base(change.path()).unwrap(), b"base\n");
+    assert!(receiver.recv().await.is_none());
+}
+
+#[tokio::test]
 async fn changed_file_picker_uses_the_registry_revision() {
     let temp_git = empty_git_repo();
     let file = temp_git.path().join("file.txt");

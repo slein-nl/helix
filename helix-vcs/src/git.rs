@@ -189,16 +189,18 @@ pub(super) fn open_repo(path: &Path, trust_full: bool) -> Result<ThreadSafeRepos
     };
     let (repo_path, _trust_from_ownership) = gix::discover::upwards_opts(&path, discover_options)
         .context("failed to discover git repo")?;
-    let (git_dir, _work_dir) = repo_path.into_repository_and_work_tree_directories();
+    let (git_dir, work_dir) = repo_path.into_repository_and_work_tree_directories();
+    // Open through the checkout's .git file to preserve the discovered worktree root.
+    // Reopening the administrative directory follows its relative gitdir backlink
+    // and can leave `..` components in status paths and diff-base prefix checks.
+    let git_path = work_dir.map(|dir| dir.join(".git")).unwrap_or(git_dir);
 
     let options = gix::open::Options::default()
         .permissions(permissions)
-        // `git_dir` is the discovered `.git` directory (or a linked-worktree git dir), so open it
-        // as-is rather than letting gix append `.git` again.
         .open_path_as_is(true)
         .with(trust);
 
-    Ok(ThreadSafeRepository::open_opts(git_dir, options)?)
+    Ok(ThreadSafeRepository::open_opts(git_path, options)?)
 }
 
 /// Emulates the result of running `git status` from the command line.
